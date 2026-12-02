@@ -112,6 +112,9 @@ def test_infinite_scroll_keeps_all_visible_pages(db, height):
     view = SmartTableView(db, TableConfig(model_class=Hit, columns=[ColumnDef("name")],
         load_mode=TableLoadMode.INFINITE, page_size=20, infinite_cache_pages=2, row_height=26))
     try:
+        # A window taller than the screen is shrunk by the window manager after the
+        # first pages load, leaving extra pages cached: keep it on screen.
+        height = min(height, app.primaryScreen().availableGeometry().height() - 100)
         view.resize(600, height)
         view.show()
         _settle(app)
