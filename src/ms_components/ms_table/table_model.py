@@ -42,7 +42,6 @@ _DATA_ROLES = frozenset(int(r) for r in (
     Qt.DisplayRole, Qt.EditRole, Qt.TextAlignmentRole, Qt.ToolTipRole, Qt.BackgroundRole,
     RAW_OBJECT_ROLE, COLUMN_DEF_ROLE,
 ))
-_QT_INT32_MAX = 2_147_483_647
 
 
 class SmartTableModel(QAbstractTableModel):
@@ -54,7 +53,7 @@ class SmartTableModel(QAbstractTableModel):
             (raw_obj, field_name, new_value) when the user edits a cell.
     """
 
-    data_loaded     = Signal(object, int)
+    data_loaded     = Signal(int, int)
     edit_requested  = Signal(object, str, object)
 
     def __init__(self, config: TableConfig, parent=None):
@@ -95,19 +94,14 @@ class SmartTableModel(QAbstractTableModel):
         """Update only the total (counters/pagination), leaving loaded rows alone."""
         new_total = max(0, int(total))
         old_total = self.rowCount()
-        if self._config.load_mode == TableLoadMode.INFINITE and new_total != old_total:
-            if max(new_total, old_total) > _QT_INT32_MAX:
-                self.beginResetModel()
-                self._total = new_total
-                self.endResetModel()
-            elif new_total > old_total:
-                self.beginInsertRows(QModelIndex(), old_total, new_total - 1)
-                self._total = new_total
-                self.endInsertRows()
-            else:
-                self.beginRemoveRows(QModelIndex(), new_total, old_total - 1)
-                self._total = new_total
-                self.endRemoveRows()
+        if self._config.load_mode == TableLoadMode.INFINITE and new_total > old_total:
+            self.beginInsertRows(QModelIndex(), old_total, new_total - 1)
+            self._total = new_total
+            self.endInsertRows()
+        elif self._config.load_mode == TableLoadMode.INFINITE and new_total < old_total:
+            self.beginRemoveRows(QModelIndex(), new_total, old_total - 1)
+            self._total = new_total
+            self.endRemoveRows()
         else:
             self._total = new_total
         self._total_is_exact = True
@@ -347,7 +341,7 @@ class SmartTableModel(QAbstractTableModel):
         self._rows[local][col_def.display_key] = value
         if emit_index is not None:
             self.dataChanged.emit(emit_index, emit_index, [Qt.DisplayRole])
-        elif row_idx <= _QT_INT32_MAX:
+        else:
             idx = self.index(row_idx, col_idx)
             self.dataChanged.emit(idx, idx, [Qt.DisplayRole])
 

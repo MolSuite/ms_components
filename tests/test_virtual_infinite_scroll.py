@@ -7,6 +7,7 @@ from typing import Optional
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QThreadPool
 from PySide6.QtGui import QKeyEvent, QWheelEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Field, Session, SQLModel, create_engine
@@ -76,13 +77,6 @@ def test_thirty_million_tall_rows_do_not_overflow_qheaderview():
     assert view._table.verticalScrollBar().maximum() == total - view._viewport_row_capacity()
     assert view._table.model().headerData(0, Qt.Vertical) == "1"
 
-    # Also verify counts past signed 32-bit int max (5 billion rows) scale cleanly.
-    view._model.load_data(sample_rows, 5_000_000_000, 1, window_start=0)
-    view._table.repaint()
-    app.processEvents()
-    assert view._model.total_items == 5_000_000_000
-    assert 0 < view._table.verticalHeader().length() < 10_000
-    assert view._table.verticalScrollBar().maximum() > 0
     view.close()
 
 
@@ -184,4 +178,92 @@ def test_virtual_scroll_refreshes_persistent_widgets():
     app.processEvents()
     shifted = view._table.indexWidget(view._table.model().index(0, 0))
     assert isinstance(shifted, QLabel) and shifted.text() == "mol-00006"
+    view.close()
+
+
+def _small_view(app, height=400):
+    config = TableConfig(
+        model_class=_VirtualRow,
+        columns=[ColumnDef("id"), ColumnDef("name")],
+        page_size=50,
+        load_mode=TableLoadMode.INFINITE,
+        show_vertical_header=True,
+    )
+    view = SmartTableView(_make_db(300), config)
+    view.resize(400, height)
+    view.show()
+    _settle(app)
+    return view
+
+
+def _ids(view):
+    return [o.id for o in view.get_selected_objects()]
+
+
+def test_select_row_takes_global_rows():
+    """Hosts call `view._table.selectRow(row)` with rows of the full table (row of an id in
+    `loaded_rows`); the viewport model must not read it as a local row."""
+    app = QApplication.instance() or QApplication(["ms-table-select-row-test"])
+    view = _small_view(app)
+    emitted = []
+    view.selection_changed.connect(emitted.append)
+
+    view._table.selectRow(40)
+    _settle(app)
+    assert _ids(view) == [41]
+    assert view._table.currentIndex().data(Qt.DisplayRole) in ("41", 41)  # scrolled into view
+    assert emitted and [o.id for o in emitted[-1]] == [41]
+    view._table.verticalScrollBar().setValue(0)
+    _settle(app)
+    assert view.current_object().id == 41  # still known with its row scrolled away
+
+    # A blocked selection model selects quietly, like a plain QTableView.
+    emitted.clear()
+    selection = view._table.selectionModel()
+    selection.blockSignals(True)
+    try:
+        view._table.selectRow(7)
+    finally:
+        selection.blockSignals(False)
+    assert _ids(view) == [8] and not emitted
+    view.close()
+
+
+def test_selection_survives_viewport_shrink():
+    app = QApplication.instance() or QApplication(["ms-table-shrink-test"])
+    view = _small_view(app)
+    bottom = view._viewport_row_capacity() - 1
+    view._table.selectRow(bottom)
+    assert _ids(view) == [bottom + 1]
+    view.resize(400, 200)
+    _settle(app)
+    assert _ids(view) == [bottom + 1]
+    view.close()
+
+
+def test_shift_selects_global_range_across_scroll():
+    app = QApplication.instance() or QApplication(["ms-table-shift-test"])
+    view = _small_view(app)
+    view._table.selectRow(2)  # anchor: id 3
+    view._table.verticalScrollBar().setValue(100)
+    _settle(app)
+    rect = view._table.visualRect(view._table.model().index(3, 1))  # id 104
+    QTest.mouseClick(view._table.viewport(), Qt.LeftButton, Qt.ShiftModifier, rect.center())
+    _settle(app)
+    first = max(3, view._model.window_start + 1)  # ids = row + 1; ranges keep only the loaded window
+    assert _ids(view) == list(range(first, 105))
+
+    # Shift+Down extends the same range by one row.
+    QApplication.sendEvent(
+        view._table, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.ShiftModifier)
+    )
+    _settle(app)
+    assert _ids(view) == list(range(first, 106))
+
+    # Ctrl+A selects every loaded row, not just the visible ones.
+    QApplication.sendEvent(
+        view._table, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    )
+    _settle(app)
+    assert len(_ids(view)) == view._model.loaded_count > view._viewport_row_capacity()
     view.close()

@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import csv
 import io
-import math
 from pathlib import Path
 from typing import Any, Optional
 
@@ -110,52 +109,6 @@ class _RowNumberHeader(QHeaderView):
         return QSize(hint.width(), self.defaultSectionSize())
 
 
-_VIRTUAL_SCROLLBAR_MAX = 2_000_000_000
-
-
-class _VirtualScrollBar(QScrollBar):
-    """External vertical scrollbar mapping 0..max_row without overflowing QScrollBar's int32 range.
-
-    Up to 2 billion rows the mapping is 1:1 so callers reading/writing value() directly get
-    exact global row indices. Beyond 2 billion rows it scales linearly.
-    """
-
-    def __init__(self, orientation: Qt.Orientation, parent=None):
-        super().__init__(orientation, parent)
-        self._row_max = 0
-        self._scale = 1
-
-    def set_row_range(self, max_row: int, page_step: int) -> None:
-        max_row = max(0, int(max_row))
-        current_row = min(self.row_value(), max_row)
-        if max_row <= _VIRTUAL_SCROLLBAR_MAX:
-            scale = 1
-            bar_max = max_row
-            bar_page = max(1, int(page_step))
-        else:
-            scale = math.ceil(max_row / _VIRTUAL_SCROLLBAR_MAX)
-            bar_max = math.ceil(max_row / scale)
-            bar_page = max(1, int(page_step) // scale)
-        self._row_max = max_row
-        self._scale = scale
-        self.setRange(0, bar_max)
-        self.setSingleStep(1)
-        self.setPageStep(bar_page)
-        target_bar = current_row if scale == 1 else min(bar_max, current_row // scale)
-        if self.value() != target_bar:
-            self.setValue(target_bar)
-
-    def row_value(self) -> int:
-        if self._scale == 1:
-            return max(0, min(self._row_max, self.value()))
-        return max(0, min(self._row_max, self.value() * self._scale))
-
-    def set_row_value(self, row: int) -> None:
-        clamped = max(0, min(self._row_max, int(row)))
-        target = clamped if self._scale == 1 else min(self.maximum(), clamped // self._scale)
-        self.setValue(target)
-
-
 class _VirtualTableView(QTableView):
     """QTableView backed by a viewport-sized model and an external virtual vertical scrollbar.
 
@@ -163,7 +116,7 @@ class _VirtualTableView(QTableView):
     QHeaderView to accumulate pixel heights across tens of millions of rows.
     """
 
-    def __init__(self, virtual_vbar: _VirtualScrollBar, owner: "SmartTableView", parent=None):
+    def __init__(self, virtual_vbar: QScrollBar, owner: "SmartTableView", parent=None):
         super().__init__(parent)
         self._virtual_vbar = virtual_vbar
         self._owner = owner
@@ -197,9 +150,18 @@ class _VirtualTableView(QTableView):
         elif rect.right() > vp.right():
             hbar.setValue(hbar.value() + rect.right() - vp.right())
         full_visible = self._owner._viewport_row_capacity()
-        if index.row() >= full_visible and self._virtual_vbar.row_value() < self._virtual_vbar._row_max:
-            step = index.row() - full_visible + 1
-            self._virtual_vbar.set_row_value(self._virtual_vbar.row_value() + step)
+        if index.row() >= full_visible:
+            self._virtual_vbar.setValue(self._virtual_vbar.value() + index.row() - full_visible + 1)
+
+    def selectRow(self, row: int) -> None:  # noqa: N802 - Qt override
+        """`row` is a global row, like the values of `verticalScrollBar()`: callers that
+        select rows of the full table keep working. A blocked selection model means
+        "select quietly", as it does for a plain QTableView."""
+        self._owner._select_virtual_global_row(row, notify=not self.selectionModel().signalsBlocked())
+
+    def selectAll(self) -> None:  # noqa: N802 - Qt override
+        if self.selectionMode() in (QAbstractItemView.ExtendedSelection, QAbstractItemView.MultiSelection):
+            self._owner._select_virtual_all()
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt override
         if event.angleDelta().y() != 0 or event.pixelDelta().y() != 0:
@@ -282,12 +244,13 @@ class SmartTableView(QWidget):
         self._delivery.done.connect(lambda finish, result: finish(result))
         self._active_popup: QWidget | None = None
         self._view_model: _VirtualViewportModel | None = None
-        self._virtual_vbar: _VirtualScrollBar | None = None
+        self._virtual_vbar: QScrollBar | None = None
         self._table_container: QWidget | None = None
         self._syncing_virtual_bar = False
         self._syncing_virtual_selection = False
         self._virtual_selected_rows: set[int] = set()
         self._virtual_current_row: int | None = None
+        self._virtual_anchor_row: int | None = None  # global start of Shift ranges
         self._virtual_current_col: int = 0
 
         self._setup_ui()
@@ -369,7 +332,9 @@ class SmartTableView(QWidget):
 
     def _virtual_paint_rows(self) -> int:
         vp_height = self._table.viewport().height()
-        if vp_height > 0:
+        # A hidden table has no real height yet (Qt gives it a few px): keep a page of rows so
+        # code selecting rows before it shows finds them. Showing it resizes and trims them.
+        if vp_height > 0 and self._table.isVisible():
             row_height = self._effective_row_height()
             return max(1, (vp_height + row_height - 1) // row_height)
         total = self._model.rowCount()
@@ -388,19 +353,29 @@ class SmartTableView(QWidget):
 
         self._syncing_virtual_bar = True
         try:
-            self._virtual_vbar.set_row_range(max_top, full_visible)
-            top_row = min(self._virtual_vbar.row_value(), max_top)
-            if self._virtual_vbar.row_value() != top_row:
-                self._virtual_vbar.set_row_value(top_row)
+            # ponytail: one scrollbar step = one row, so tables stop at 2^31 rows (QScrollBar is int32)
+            self._virtual_vbar.setRange(0, max_top)
+            self._virtual_vbar.setPageStep(full_visible)
+            top_row = self._virtual_vbar.value()
         finally:
             self._syncing_virtual_bar = False
 
         self._virtual_vbar.setVisible(self._model.loaded_count > 0 and max_top > 0)
-        top_changed = self._view_model.set_viewport(top_row, paint_rows)
-        if top_changed:
-            self._apply_virtual_selection()
-            if self._has_widget_factory():
-                self._refresh_persistent_widgets()
+        self._move_virtual_viewport(top_row)
+
+    def _move_virtual_viewport(self, top_row: int) -> None:
+        """Point the viewport model at `top_row` and keep the global selection.
+
+        Shrinking or re-pointing the local rows makes Qt report selection changes for rows that
+        only left the viewport; those are muted here so they never edit the global selection."""
+        self._syncing_virtual_selection = True
+        try:
+            top_changed = self._view_model.set_viewport(top_row, self._virtual_paint_rows())
+        finally:
+            self._syncing_virtual_selection = False
+        self._apply_virtual_selection()
+        if top_changed and self._has_widget_factory():
+            self._refresh_persistent_widgets()
 
     def _on_virtual_viewport_resized(self) -> None:
         if self._view_model is None:
@@ -416,14 +391,14 @@ class SmartTableView(QWidget):
             return
         row_count = self._view_model.rowCount()
         col_count = self._view_model.columnCount()
+        top = self._view_model.top_row
         self._syncing_virtual_selection = True
         selection_model.blockSignals(True)
         try:
             selection_model.clearSelection()
             if row_count > 0 and col_count > 0:
-                for global_row in sorted(self._virtual_selected_rows):
-                    local = self._view_model.to_local_row(global_row)
-                    if 0 <= local < row_count:
+                for local in range(row_count):
+                    if top + local in self._virtual_selected_rows:
                         selection_model.select(
                             self._view_model.index(local, 0),
                             QItemSelectionModel.Select | QItemSelectionModel.Rows,
@@ -439,8 +414,32 @@ class SmartTableView(QWidget):
         finally:
             selection_model.blockSignals(False)
             self._syncing_virtual_selection = False
+        # Signals were blocked, so the view was not told to repaint the new highlight.
+        self._table.viewport().update()
 
-    def _select_virtual_global_row(self, global_row: int, col: int = 0) -> None:
+    def _virtual_range(self, a: int, b: int) -> set[int]:
+        # ponytail: a range keeps only the loaded window (the only rows with objects to return);
+        # Ctrl+Shift+End over 33M rows would otherwise build a 33M-int set. Store (lo, hi)
+        # pairs if rows loaded later must also show as selected.
+        lo = max(min(a, b), self._model.window_start)
+        hi = min(max(a, b), self._model.window_end - 1)
+        return set(range(lo, hi + 1))
+
+    def _set_virtual_selection(self, rows: set[int], current: int | None, *, notify: bool = True) -> None:
+        self._virtual_selected_rows = rows
+        self._virtual_current_row = current
+        self._apply_virtual_selection()
+        objs = self.get_selected_objects()
+        self._selected_count = len(objs)
+        self._update_result_count_label(self._model.total_items)
+        if notify:
+            self.selection_changed.emit(objs)
+
+    def _select_virtual_global_row(
+        self, global_row: int, col: int = 0, *, extend: bool = False, notify: bool = True,
+    ) -> None:
+        """Make `global_row` current (scrolling it into view) and select it, or with `extend`
+        the range from the anchor to it."""
         if self._view_model is None or self._virtual_vbar is None:
             return
         total = self._model.rowCount()
@@ -450,17 +449,19 @@ class SmartTableView(QWidget):
         full_visible = self._viewport_row_capacity()
         top_row = self._view_model.top_row
         if target < top_row:
-            self._virtual_vbar.set_row_value(target)
+            self._virtual_vbar.setValue(target)
         elif target >= top_row + full_visible:
-            self._virtual_vbar.set_row_value(target - full_visible + 1)
-        self._virtual_selected_rows = {target}
-        self._virtual_current_row = target
+            self._virtual_vbar.setValue(target - full_visible + 1)
         self._virtual_current_col = max(0, int(col))
-        self._apply_virtual_selection()
-        objs = self.get_selected_objects()
-        self._selected_count = len(objs)
-        self._update_result_count_label(self._model.total_items)
-        self.selection_changed.emit(objs)
+        if extend and self._virtual_anchor_row is not None:
+            rows = self._virtual_range(self._virtual_anchor_row, target)
+        else:
+            rows = {target}
+            self._virtual_anchor_row = target
+        self._set_virtual_selection(rows, target, notify=notify)
+
+    def _select_virtual_all(self) -> None:
+        self._set_virtual_selection(set(self._model.loaded_rows), self._virtual_current_row)
 
     def _handle_virtual_key(self, event) -> bool:
         if self._view_model is None or self._virtual_vbar is None:
@@ -470,42 +471,38 @@ class SmartTableView(QWidget):
             return False
         key = event.key()
         mods = event.modifiers()
-        if mods & Qt.KeyboardModifier.ShiftModifier:
-            return False
+        extend = bool(mods & Qt.KeyboardModifier.ShiftModifier) and (
+            self._table.selectionMode() == QAbstractItemView.ExtendedSelection
+        )
         cur = self._table.currentIndex()
         col = cur.column() if cur.isValid() else self._virtual_current_col
-        cur_global = (
-            self._view_model.to_global_row(cur.row())
-            if cur.isValid()
-            else (self._virtual_current_row if self._virtual_current_row is not None else self._view_model.top_row)
-        )
+        if cur.isValid():
+            cur_global = self._view_model.to_global_row(cur.row())
+        else:
+            cur_global = self._virtual_current_row
+        top = self._view_model.top_row
         full_visible = self._viewport_row_capacity()
 
-        if key == Qt.Key.Key_Down:
-            if cur_global < total - 1:
-                self._select_virtual_global_row(cur_global + 1, col)
-            return True
-        if key == Qt.Key.Key_Up:
-            if cur_global > 0:
-                self._select_virtual_global_row(cur_global - 1, col)
-            return True
-        if key == Qt.Key.Key_PageDown:
-            new_top = min(self._virtual_vbar._row_max, self._view_model.top_row + full_visible)
-            self._virtual_vbar.set_row_value(new_top)
-            self._select_virtual_global_row(min(total - 1, cur_global + full_visible), col)
-            return True
-        if key == Qt.Key.Key_PageUp:
-            new_top = max(0, self._view_model.top_row - full_visible)
-            self._virtual_vbar.set_row_value(new_top)
-            self._select_virtual_global_row(max(0, cur_global - full_visible), col)
-            return True
-        if key == Qt.Key.Key_Home and (mods & Qt.KeyboardModifier.ControlModifier):
-            self._select_virtual_global_row(0, col)
-            return True
-        if key == Qt.Key.Key_End and (mods & Qt.KeyboardModifier.ControlModifier):
-            self._select_virtual_global_row(total - 1, col)
-            return True
-        return False
+        if key in (Qt.Key.Key_Down, Qt.Key.Key_Up) and cur_global is None:
+            target = top  # nothing current yet: the first arrow lands on the first visible row
+        elif key == Qt.Key.Key_Down:
+            target = min(total - 1, cur_global + 1)
+        elif key == Qt.Key.Key_Up:
+            target = max(0, cur_global - 1)
+        elif key == Qt.Key.Key_PageDown:
+            self._virtual_vbar.setValue(top + full_visible)
+            target = min(total - 1, (top if cur_global is None else cur_global) + full_visible)
+        elif key == Qt.Key.Key_PageUp:
+            self._virtual_vbar.setValue(top - full_visible)
+            target = max(0, (top if cur_global is None else cur_global) - full_visible)
+        elif key == Qt.Key.Key_Home and (mods & Qt.KeyboardModifier.ControlModifier):
+            target = 0
+        elif key == Qt.Key.Key_End and (mods & Qt.KeyboardModifier.ControlModifier):
+            target = total - 1
+        else:
+            return False
+        self._select_virtual_global_row(target, col, extend=extend)
+        return True
 
     def ensure_viewport_filled(self, *, force: bool = False) -> bool:
         """One tick of a job's start-up: reload rows only once there are enough to
@@ -633,7 +630,7 @@ class SmartTableView(QWidget):
             table_row = QHBoxLayout(self._table_container)
             table_row.setContentsMargins(0, 0, 0, 0)
             table_row.setSpacing(0)
-            self._virtual_vbar = _VirtualScrollBar(Qt.Vertical, self._table_container)
+            self._virtual_vbar = QScrollBar(Qt.Vertical, self._table_container)
             self._virtual_vbar.setVisible(False)
             self._table = _VirtualTableView(self._virtual_vbar, self, self._table_container)
             self._view_model = _VirtualViewportModel(self._model, self)
@@ -1090,7 +1087,7 @@ class SmartTableView(QWidget):
         if self._view_model is not None:
             self._apply_virtual_selection()
         self._update_result_count_label(total)
-        self.data_refreshed.emit(min(int(total), 2_147_483_647))
+        self.data_refreshed.emit(total)
         # Place persistent widgets in the new cells
         self._refresh_persistent_widgets()
         self._schedule_infinite_autofill()
@@ -1114,28 +1111,39 @@ class SmartTableView(QWidget):
         if self._syncing_virtual_selection:
             return
         if self._view_model is not None:
+            # Qt's selection only knows the viewport's local rows; mirror it into global rows.
             selection_model = self._table.selectionModel()
+            if selection_model is None:
+                return
             mods = QApplication.keyboardModifiers()
-            additive = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
-            if additive and selected is not None and deselected is not None:
+            cur = selection_model.currentIndex()
+            cur_global = self._view_model.to_global_row(cur.row()) if cur.isValid() else None
+            if cur.isValid():
+                self._virtual_current_col = cur.column()
+            if (
+                mods & Qt.KeyboardModifier.ShiftModifier
+                and self._virtual_anchor_row is not None
+                and cur_global is not None
+                and self._table.selectionMode() == QAbstractItemView.ExtendedSelection
+            ):
+                # Qt anchors Shift ranges on a local row that may have scrolled to another
+                # molecule since; rebuild the range from the global anchor instead.
+                self._set_virtual_selection(self._virtual_range(self._virtual_anchor_row, cur_global), cur_global)
+                return
+            if mods & Qt.KeyboardModifier.ControlModifier and selected is not None and deselected is not None:
                 for idx in deselected.indexes():
                     if idx.column() == 0:
                         self._virtual_selected_rows.discard(self._view_model.to_global_row(idx.row()))
                 for idx in selected.indexes():
                     if idx.column() == 0:
                         self._virtual_selected_rows.add(self._view_model.to_global_row(idx.row()))
-            elif selection_model is not None:
+            else:
                 self._virtual_selected_rows = {
                     self._view_model.to_global_row(idx.row())
                     for idx in selection_model.selectedRows()
                 }
-            if selection_model is not None:
-                cur = selection_model.currentIndex()
-                if cur.isValid():
-                    self._virtual_current_row = self._view_model.to_global_row(cur.row())
-                    self._virtual_current_col = cur.column()
-                else:
-                    self._virtual_current_row = None
+            self._virtual_current_row = cur_global
+            self._virtual_anchor_row = cur_global
         objs = self.get_selected_objects()
         self._selected_count = len(objs)
         self._update_result_count_label(self._model.total_items)
@@ -1144,16 +1152,9 @@ class SmartTableView(QWidget):
     def _on_scroll_changed(self, value: int) -> None:
         if not self._is_infinite_mode() or self._syncing_virtual_bar:
             return
-        first = (
-            self._virtual_vbar.row_value()
-            if self._virtual_vbar is not None
-            else max(0, int(value))
-        )
+        first = max(0, int(value))
         if self._view_model is not None:
-            if self._view_model.set_viewport(first, self._virtual_paint_rows()):
-                self._apply_virtual_selection()
-                if self._has_widget_factory():
-                    self._refresh_persistent_widgets()
+            self._move_virtual_viewport(first)
         capacity = self._viewport_row_capacity()
         margin_rows = max(1, self._config.infinite_scroll_margin // self._effective_row_height())
         last = min(max(0, self._model.rowCount() - 1), first + capacity - 1)
@@ -1567,7 +1568,7 @@ class SmartTableView(QWidget):
         """Reload data from the DB with the current filter/sort/page state."""
         if self._is_infinite_mode():
             self._virtual_selected_rows.clear()
-            self._virtual_current_row = None
+            self._virtual_current_row = self._virtual_anchor_row = None
             self._builder.set_page(1)
             self._new_generation()
             # The first page stays on this thread (hosts select it right after refresh());
@@ -1633,7 +1634,8 @@ class SmartTableView(QWidget):
                 matched_rows.append(row)
         if self._view_model is not None:
             self._virtual_selected_rows = set(matched_rows)
-            self._virtual_current_row = matched_rows[-1] if matched_rows else None
+            if matched_rows:  # rows left out of the window keep their place as current/anchor
+                self._virtual_current_row = self._virtual_anchor_row = matched_rows[-1]
             self._apply_virtual_selection()
             return
         selection_model = self._table.selectionModel()
@@ -1786,21 +1788,20 @@ class SmartTableView(QWidget):
         self._table.viewport().update()
 
     def get_selected_objects(self) -> list[Any]:
-        """Return the list of selected SQLModel objects."""
+        """Return the selected SQLModel objects in table order (loaded rows only)."""
         if self._view_model is not None:
-            objs = []
-            for global_row in sorted(self._virtual_selected_rows):
-                raw = self._model.get_raw_object(global_row)
-                if raw is not None:
-                    objs.append(raw)
-            return objs
-        indexes = self._table.selectionModel().selectedRows()
-        objs = []
-        for idx in indexes:
-            raw = idx.data(RAW_OBJECT_ROLE)
-            if raw is not None:
-                objs.append(raw)
-        return objs
+            raws = (self._model.get_raw_object(row) for row in sorted(self._virtual_selected_rows))
+        else:
+            indexes = sorted(self._table.selectionModel().selectedRows(), key=lambda idx: idx.row())
+            raws = (idx.data(RAW_OBJECT_ROLE) for idx in indexes)
+        return [raw for raw in raws if raw is not None]
+
+    def current_object(self) -> Optional[Any]:
+        """The object of the current row (last clicked or moved to), even scrolled out of view."""
+        if self._view_model is not None:
+            row = self._virtual_current_row
+            return None if row is None else self._model.get_raw_object(row)
+        return self._table.currentIndex().data(RAW_OBJECT_ROLE)
 
     def get_selected_object(self) -> Optional[Any]:
         """Return the first selected object, or None."""
