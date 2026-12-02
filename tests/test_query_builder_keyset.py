@@ -106,6 +106,39 @@ def test_infinite_scroll_replaces_old_pages_and_counts_once(db, monkeypatch):
     assert view._infinite_loaded_end == 11 * PAGE  # the frontier, which is what the label shows
 
 
+@pytest.mark.parametrize("height", [820, 1820])
+def test_infinite_scroll_keeps_all_visible_pages(db, height):
+    app = QApplication.instance() or QApplication([])
+    view = SmartTableView(db, TableConfig(model_class=Hit, columns=[ColumnDef("name")],
+        load_mode=TableLoadMode.INFINITE, page_size=20, infinite_cache_pages=2, row_height=26))
+    try:
+        # A window taller than the screen is shrunk by the window manager after the
+        # first pages load, leaving extra pages cached: keep it on screen.
+        height = min(height, app.primaryScreen().availableGeometry().height() - 100)
+        view.resize(600, height)
+        view.show()
+        _settle(app)
+        table = view.view
+        for first in (17, 217, 17):
+            table.verticalScrollBar().setValue(first)
+            _settle(app)
+            # rowAt() is a viewport-model row in virtual mode: map it to the table's row.
+            last = view._to_global_row(table.rowAt(table.viewport().height() - 1))
+            assert view._to_global_row(table.rowAt(0)) == first
+            assert last // 20 - first // 20 >= 2
+            assert [view._model.get_raw_object(row).id for row in range(first, last + 1)
+                    if view._model.is_row_loaded(row)] == list(range(first + 1, last + 2))
+            assert len(view._infinite_pages) == last // 20 - first // 20 + 1
+            resets = []
+            record_reset = lambda: resets.append(True)
+            view._model.modelReset.connect(record_reset)
+            _settle(app)
+            view._model.modelReset.disconnect(record_reset)
+            assert not resets
+    finally:
+        view.close()
+
+
 def test_a_column_can_be_a_sql_expression(db):
     band = case((Hit.score >= 5.0, "high"), else_="low")
     config = TableConfig(

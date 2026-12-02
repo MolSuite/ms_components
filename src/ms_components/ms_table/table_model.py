@@ -222,16 +222,9 @@ class SmartTableModel(QAbstractTableModel):
 
         return None
 
-    def data(
-        self,
-        index: QModelIndex,
-        role: int = Qt.DisplayRole
-    ) -> Any:
-        if int(role) not in _DATA_ROLES or not index.isValid():
+    def _data_for(self, row_idx: int, col_idx: int, role: int = Qt.DisplayRole) -> Any:
+        if int(role) not in _DATA_ROLES:
             return None
-
-        row_idx = index.row()
-        col_idx = index.column()
 
         # Row-number column
         if self._config.show_row_numbers:
@@ -294,11 +287,19 @@ class SmartTableModel(QAbstractTableModel):
             case _:
                 return None
 
-    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
-        if not index.isValid() or self.get_row_data(index.row()) is None:
+    def data(
+        self,
+        index: QModelIndex,
+        role: int = Qt.DisplayRole
+    ) -> Any:
+        if not index.isValid():
+            return None
+        return self._data_for(index.row(), index.column(), role)
+
+    def _flags_for(self, row_idx: int, col_idx: int) -> Qt.ItemFlag:
+        if self.get_row_data(row_idx) is None:
             return Qt.NoItemFlags
 
-        col_idx = index.column()
         if self._config.show_row_numbers:
             if col_idx == 0:
                 return _BASE_FLAGS
@@ -308,33 +309,219 @@ class SmartTableModel(QAbstractTableModel):
             return _EDITABLE_FLAGS
         return _BASE_FLAGS
 
+    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
+        if not index.isValid():
+            return Qt.NoItemFlags
+        return self._flags_for(index.row(), index.column())
+
+    def _set_data_for(
+        self,
+        row_idx: int,
+        col_idx: int,
+        value: Any,
+        role: int = Qt.EditRole,
+        *,
+        emit_index: Optional[QModelIndex] = None,
+    ) -> bool:
+        if role != Qt.EditRole:
+            return False
+
+        visible_col = col_idx - (1 if self._config.show_row_numbers else 0)
+        if not (0 <= visible_col < len(self._visible_cols)):
+            return False
+
+        col_def  = self._visible_cols[visible_col]
+        raw_obj  = self.get_raw_object(row_idx)
+
+        if raw_obj is None or not col_def.editable:
+            return False
+
+        # Update the local cache
+        local = row_idx - self._window_start
+        self._rows[local][col_def.display_key] = value
+        if emit_index is not None:
+            self.dataChanged.emit(emit_index, emit_index, [Qt.DisplayRole])
+        else:
+            idx = self.index(row_idx, col_idx)
+            self.dataChanged.emit(idx, idx, [Qt.DisplayRole])
+
+        # Notify the layer above so it can persist to the DB
+        self.edit_requested.emit(raw_obj, col_def.field, value)
+        return True
+
     def setData(
         self,
         index: QModelIndex,
         value: Any,
         role: int = Qt.EditRole
     ) -> bool:
-        if role != Qt.EditRole or not index.isValid():
+        if not index.isValid():
+            return False
+        return self._set_data_for(index.row(), index.column(), value, role, emit_index=index)
+
+
+class _VirtualViewportModel(QAbstractTableModel):
+    """Viewport-sized window over a SmartTableModel for virtual infinite scrolling.
+
+    QHeaderView stores total pixel length in a 32-bit signed int, so giving QTableView
+    30M+ rows at 84 px overflows INT_MAX and freezes painting. Keeping QTableView's
+    model capped to the visible viewport rows eliminates that ceiling at any row count
+    and row height while SmartTableModel keeps global row coordinates for callers.
+    """
+
+    def __init__(self, source: SmartTableModel, parent=None):
+        super().__init__(parent)
+        self._source = source
+        self._top_row = 0
+        self._viewport_rows = 50
+        self._row_count = self._target_row_count()
+
+        source.modelAboutToBeReset.connect(self._on_source_about_to_reset)
+        source.modelReset.connect(self._on_source_reset)
+        source.rowsInserted.connect(self._sync_row_count)
+        source.rowsRemoved.connect(self._sync_row_count)
+        source.dataChanged.connect(self._on_source_data_changed)
+        source.headerDataChanged.connect(self._on_source_header_changed)
+
+    @property
+    def source_model(self) -> SmartTableModel:
+        return self._source
+
+    @property
+    def top_row(self) -> int:
+        return self._top_row
+
+    @property
+    def total_items(self) -> int:
+        return self._source.total_items
+
+    def to_global_row(self, local_row: int) -> int:
+        return self._top_row + int(local_row)
+
+    def to_local_row(self, global_row: int) -> int:
+        return int(global_row) - self._top_row
+
+    def _target_row_count(self) -> int:
+        remaining = max(0, self._source.rowCount() - self._top_row)
+        return min(self._viewport_rows, remaining)
+
+    def _sync_row_count(self, *_args) -> None:
+        new_count = self._target_row_count()
+        old_count = self._row_count
+        if new_count > old_count:
+            self.beginInsertRows(QModelIndex(), old_count, new_count - 1)
+            self._row_count = new_count
+            self.endInsertRows()
+        elif new_count < old_count:
+            self.beginRemoveRows(QModelIndex(), new_count, old_count - 1)
+            self._row_count = new_count
+            self.endRemoveRows()
+
+    def set_viewport(self, top_row: int, viewport_rows: int) -> bool:
+        """Move or resize the visible window. Returns True when top_row changed."""
+        new_top = max(0, int(top_row))
+        new_cap = max(1, int(viewport_rows))
+        old_top = self._top_row
+        old_count = self._row_count
+
+        self._top_row = new_top
+        self._viewport_rows = new_cap
+        new_count = self._target_row_count()
+
+        if new_top == old_top and new_count == old_count:
             return False
 
-        col_idx = index.column()
-        if self._config.show_row_numbers:
-            col_idx -= 1
+        if new_count > old_count:
+            self.beginInsertRows(QModelIndex(), old_count, new_count - 1)
+            self._row_count = new_count
+            self.endInsertRows()
+        elif new_count < old_count:
+            self.beginRemoveRows(QModelIndex(), new_count, old_count - 1)
+            self._row_count = new_count
+            self.endRemoveRows()
 
-        if not (0 <= col_idx < len(self._visible_cols)):
+        if new_top != old_top and self._row_count > 0:
+            cols = self.columnCount()
+            if cols > 0:
+                self.dataChanged.emit(
+                    self.index(0, 0),
+                    self.index(self._row_count - 1, cols - 1),
+                )
+            self.headerDataChanged.emit(Qt.Vertical, 0, self._row_count - 1)
+        return new_top != old_top
+
+    def _on_source_about_to_reset(self) -> None:
+        self.beginResetModel()
+
+    def _on_source_reset(self) -> None:
+        self._row_count = self._target_row_count()
+        self.endResetModel()
+
+    def _on_source_data_changed(
+        self,
+        top_left: QModelIndex,
+        bottom_right: QModelIndex,
+        roles=None,
+    ) -> None:
+        if self._row_count <= 0 or not top_left.isValid() or not bottom_right.isValid():
+            return
+        start = max(top_left.row(), self._top_row)
+        end = min(bottom_right.row(), self._top_row + self._row_count - 1)
+        if start > end:
+            return
+        local_tl = self.index(start - self._top_row, top_left.column())
+        local_br = self.index(end - self._top_row, bottom_right.column())
+        self.dataChanged.emit(local_tl, local_br, list(roles) if roles else [])
+
+    def _on_source_header_changed(self, orientation: Qt.Orientation, first: int, last: int) -> None:
+        if orientation == Qt.Horizontal:
+            self.headerDataChanged.emit(orientation, first, last)
+            return
+        if self._row_count <= 0:
+            return
+        start = max(first, self._top_row)
+        end = min(last, self._top_row + self._row_count - 1)
+        if start <= end:
+            self.headerDataChanged.emit(Qt.Vertical, start - self._top_row, end - self._top_row)
+
+    def get_row_data(self, row: int) -> Optional[dict]:
+        return self._source.get_row_data(self._top_row + int(row))
+
+    def get_raw_object(self, row: int) -> Optional[Any]:
+        return self._source.get_raw_object(self._top_row + int(row))
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return self._row_count
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return self._source.columnCount(parent)
+
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.DisplayRole,
+    ) -> Any:
+        if orientation == Qt.Vertical:
+            return self._source.headerData(self._top_row + section, orientation, role)
+        return self._source.headerData(section, orientation, role)
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+        return self._source._data_for(self._top_row + index.row(), index.column(), role)
+
+    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
+        if not index.isValid():
+            return Qt.NoItemFlags
+        return self._source._flags_for(self._top_row + index.row(), index.column())
+
+    def setData(self, index: QModelIndex, value: Any, role: int = Qt.EditRole) -> bool:
+        if not index.isValid():
             return False
-
-        col_def  = self._visible_cols[col_idx]
-        raw_obj  = self.get_raw_object(index.row())
-
-        if raw_obj is None or not col_def.editable:
-            return False
-
-        # Update the local cache
-        local = index.row() - self._window_start
-        self._rows[local][col_def.display_key] = value
-        self.dataChanged.emit(index, index, [Qt.DisplayRole])
-
-        # Notify the layer above so it can persist to the DB
-        self.edit_requested.emit(raw_obj, col_def.field, value)
-        return True
+        ok = self._source._set_data_for(self._top_row + index.row(), index.column(), value, role)
+        if ok:
+            self.dataChanged.emit(index, index, [Qt.DisplayRole])
+        return ok
