@@ -1149,19 +1149,27 @@ class SmartTableView(QWidget):
         self._update_result_count_label(self._model.total_items)
         self.selection_changed.emit(objs)
 
+
+    def _visible_infinite_rows(self, first: int) -> tuple[int, int]:
+        height = self._table.viewport().height()
+        if height <= 0:
+            return first, first
+        last = self._table.rowAt(height - 1)  # a viewport-model row in virtual mode
+        return first, self._model.rowCount() - 1 if last < 0 else self._to_global_row(last)
+
     def _on_scroll_changed(self, value: int) -> None:
-        if not self._is_infinite_mode() or self._syncing_virtual_bar:
+        if not self._is_infinite_mode() or self._syncing_virtual_bar or not self._model.rowCount():
             return
         first = max(0, int(value))
         if self._view_model is not None:
             self._move_virtual_viewport(first)
-        capacity = self._viewport_row_capacity()
-        margin_rows = max(1, self._config.infinite_scroll_margin // self._effective_row_height())
-        last = min(max(0, self._model.rowCount() - 1), first + capacity - 1)
-        if first < self._model.window_start:
-            self._ensure_infinite_row(first)
-        elif last >= self._model.window_end - margin_rows:
-            self._ensure_infinite_row(last)
+        first, last = self._visible_infinite_rows(first)
+        start, end = self._model.window_start, self._model.window_end
+        # Fill adjacent pages when the view overlaps the window, otherwise start at the jump target.
+        if first < start:
+            self._ensure_infinite_row(start - 1 if last >= start else first)
+        elif last >= end:
+            self._ensure_infinite_row(end if first < end else first)
 
     def _schedule_infinite_autofill(self) -> None:
         if not self._is_infinite_mode() or self._infinite_autofill_scheduled:
@@ -1171,21 +1179,10 @@ class SmartTableView(QWidget):
 
     def _auto_fill_infinite_viewport(self) -> None:
         self._infinite_autofill_scheduled = False
-        if not self._is_infinite_mode():
-            return
         if self._loading_more:
-            self._schedule_infinite_autofill()
             return
-        if self._model.total_items == 0:
-            return
-        # A refresh reloads from the top but leaves the scrollbar where it was, so no scroll
-        # signal comes: load the rows the viewport shows, or they stay blank until one does.
+        # Page delivery schedules another fill if the view still needs rows.
         self._on_scroll_changed(self._table.verticalScrollBar().value())
-        if not self._infinite_has_more:
-            return
-        if self._model.loaded_count >= self._viewport_row_capacity():
-            return
-        self.load_next_page()
 
     def _on_refresh_clicked(self):
         # Reload this table where the user is looking (scroll and selection kept), then let
@@ -1732,35 +1729,31 @@ class SmartTableView(QWidget):
         self._run_async(fn, done, jump=True)
 
     def _replace_infinite_window(self, focus_page: int) -> None:
-        cache_pages = max(
-            1,
-            min(
-                self._config.infinite_cache_pages,
-                max(1, self._config.max_loaded_rows // self._builder.page_size),
-            ),
-        )
-        known_pages = sorted(self._infinite_pages)
-        if not known_pages:
-            return
-        # Only pages contiguous with the focus: the model window is one run of rows, so a gap
-        # (a jump from page 0 to 2) would show page 2's rows where page 1's belong.
-        step = -1 if focus_page >= max(known_pages) else 1
-        keep = [focus_page]
-        while len(keep) < cache_pages and keep[-1] + step in self._infinite_pages:
-            keep.append(keep[-1] + step)
-        keep.sort()
-        self._infinite_pages = {page: self._infinite_pages[page] for page in keep}
-        start_page = min(keep)
-        rows = [row for page in sorted(keep) for row in self._infinite_pages[page]]
-        end = (max(keep) * self._builder.page_size) + len(self._infinite_pages[max(keep)])
         scroll_value = self._table.verticalScrollBar().value()
+        page_size = self._builder.page_size
+        first, last = self._visible_infinite_rows(scroll_value)
+        first_page = first // page_size
+        visible_pages = last // page_size - first_page + 1
+        configured_pages = min(self._config.infinite_cache_pages, self._config.max_loaded_rows // page_size)
+        cache_pages = max(1, visible_pages, configured_pages)
+        # The model holds one contiguous run. Keep the fetched page and prioritize visible pages.
+        available_start = available_end = focus_page
+        while available_start - 1 in self._infinite_pages:
+            available_start -= 1
+        while available_end + 1 in self._infinite_pages:
+            available_end += 1
+        start_page = max(available_start, min(first_page, focus_page), focus_page - cache_pages + 1)
+        end_page = min(available_end, start_page + cache_pages - 1)
+        start_page = max(available_start, end_page - cache_pages + 1)
+        self._infinite_pages = {page: self._infinite_pages[page] for page in range(start_page, end_page + 1)}
+        rows = [row for page in self._infinite_pages.values() for row in page]
         selected_ids = self._selected_object_ids()
         self._builder.set_page(focus_page + 1)
         self._model.load_data(
             rows,
             self._infinite_total_hint,
             focus_page + 1,
-            window_start=start_page * self._builder.page_size,
+            window_start=start_page * page_size,
             total_is_exact=self._infinite_total_exact,
         )
         self._restore_selected_object_ids(selected_ids)

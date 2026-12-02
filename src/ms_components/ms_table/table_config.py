@@ -311,8 +311,7 @@ class TableConfig:
         page_size_options:  Options offered by the pagination dropdown.
         load_mode:          "paginated" uses PaginationControl; "infinite"
                             loads the next page as the end comes into view.
-        infinite_scroll_margin: Distance in px from the end at which more rows
-                            are requested.
+        infinite_scroll_margin: Legacy setting kept for configuration compatibility.
         max_export_rows:    Row cap for exports.
         selectable:         Allow row selection.
         multi_select:       Allow multi-selection.
@@ -333,9 +332,9 @@ class TableConfig:
                             filtering and sorting.
         show_filters:       False = "simple" table: no column offers a filter.
         show_search:        False = "simple" table: no column offers a search.
-        infinite_cache_pages: Contiguous pages kept in INFINITE mode. Old pages
-                              are replaced, so memory does not grow with scroll.
-        max_loaded_rows:    Compatibility: extra absolute ceiling for the window.
+        infinite_cache_pages: Contiguous pages kept in INFINITE mode. The window
+                              grows as needed to cover all visible rows.
+        max_loaded_rows:    Additional cache ceiling outside the visible range.
     """
     model_class:            Type[SQLModel]
     columns:                list[ColumnDef]           = field(default_factory=list)
