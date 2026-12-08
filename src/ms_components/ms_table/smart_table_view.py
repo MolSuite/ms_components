@@ -86,7 +86,10 @@ class _Query(QRunnable):
             result = self._fn()
         except Exception as exc:  # re-raised on the GUI thread, like a synchronous query
             result = exc
-        self._delivery.done.emit(self._finish, result)
+        try:
+            self._delivery.done.emit(self._finish, result)
+        except RuntimeError:  # the table was closed while this ran: nobody waits for the answer
+            pass
 
 
 class _RowNumberHeader(QHeaderView):
