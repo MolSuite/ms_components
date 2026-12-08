@@ -316,18 +316,37 @@ class MolSuiteMonitorWidget(QWidget):
     def _selected_job_id(self) -> str | None:
         return self._jobs_view.selected_job_id()
 
-    def _cancel_selected_job(self) -> None:
+    def _cancel_selected_job(self, keep_dependents: bool = False) -> None:
         if self._bridge is None:
             return
         job_id = self._selected_job_id()
         if not job_id:
             return
-        if self._bridge.cancel_job(job_id):
+        if self._bridge.cancel_job(job_id, keep_dependents=keep_dependents):
             self._bridge.request_refresh()
+
+    def _waiters(self, job) -> list:
+        """The unfinished jobs that wait for `job`."""
+        return [other for other in getattr(self._snapshot, "jobs", ()) or ()
+                if job.job_id in other.after and other.job_id != job.job_id and not other.is_terminal]
+
+    def _set_cancel_menu(self, job) -> None:
+        """With jobs waiting for it, Cancel asks whether they fail with it or go on without it."""
+        waiters = self._waiters(job) if job is not None and not job.is_terminal and not job.canceling else []
+        if not waiters:
+            self._cancel_button.setMenu(None)
+            return
+        menu = QMenu(self._cancel_button)
+        them = waiters[0].title or waiters[0].name if len(waiters) == 1 else f"the {len(waiters)} jobs"
+        menu.addAction(f"Cancel it and {them} waiting for it", self._cancel_selected_job)
+        menu.addAction(f"Cancel only this job: {them} go on with what it did",
+                       lambda: self._cancel_selected_job(keep_dependents=True))
+        self._cancel_button.setMenu(menu)
 
     def _set_job_actions(self, job) -> None:
         stopped = job is not None and job.status in ("canceled", "interrupted")
         self._cancel_button.setEnabled(job is not None and not job.is_terminal)
+        self._set_cancel_menu(job)
         forcing = job is not None and job.canceling and not job.is_terminal
         self._cancel_button.setText("Cancel now" if forcing else "Cancel")
         self._cancel_button.setToolTip("Stop waiting for its other machine: what is still there is left as it is"

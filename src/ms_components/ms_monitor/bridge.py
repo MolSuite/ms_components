@@ -135,7 +135,8 @@ class MolSuiteMonitorBridge(QObject):
             ]
         return JobDetailState(job_id=job_id, job=job, failures=failures)
 
-    def cancel_job(self, job_id: str) -> bool:
+    def cancel_job(self, job_id: str, *, keep_dependents: bool = False) -> bool:
+        """``keep_dependents``: the jobs waiting for it go on with what it did instead of failing."""
         job = self._visible_job(job_id) or self._visible_job(job_id, refresh=True)
         if job is None:
             self._emit_action_failed("cancel_job", f"Job '{job_id}' is not visible in the current monitor snapshot.")
@@ -147,7 +148,10 @@ class MolSuiteMonitorBridge(QObject):
             self._emit_action_failed("cancel_job", f"Job '{job_id}' runs in another process; cancel it there.")
             return False
         try:
-            self._workspace.engine.cancel(job.engine_id)
+            if keep_dependents:
+                self._workspace.engine.cancel(job.engine_id, keep_dependents=True)
+            else:
+                self._workspace.engine.cancel(job.engine_id)
         except Exception as exc:
             self._emit_action_failed("cancel_job", str(exc))
             return False

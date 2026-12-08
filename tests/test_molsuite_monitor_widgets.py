@@ -497,3 +497,21 @@ def test_a_job_submitted_after_others_still_going_says_it_waits_for_them_by_name
     said = {job.job_id: counts_label(job) for job in widget._jobs_view.jobs()}
     assert said["dock"].endswith("· waits for Prepare receptors")
     assert "waits for" not in said["free"]  # what it came after has ended: it waits for room, not for a job
+
+
+def test_cancel_offers_to_keep_the_jobs_waiting_for_the_selected_one():
+    QApplication.instance() or QApplication([])
+    widget = MolSuiteMonitorWidget()
+    calls = []
+    widget._bridge = SimpleNamespace(cancel_job=lambda job_id, **kw: calls.append((job_id, kw)) or False,
+                                     select_job=lambda job_id: None, get_job_detail=lambda job_id: None)
+    gen = _job(job_id="gen", name="3d")
+    prep = _job(job_id="prep", name="prepare", title="Prepare ligands", status="waiting", after=("gen",))
+    widget.update_snapshot(ProjectMonitorState(project_id="p", has_project=True, jobs=[gen, prep]))
+    widget._jobs_view.select_job("gen")
+    menu = widget._cancel_button.menu()
+    assert menu is not None and "Prepare ligands" in menu.actions()[0].text()
+    menu.actions()[1].trigger()
+    assert calls == [("gen", {"keep_dependents": True})]
+    widget._jobs_view.select_job("prep")  # nothing waits for it: a plain button
+    assert widget._cancel_button.menu() is None
