@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 
 
 TERMINAL_JOB_STATUSES = {"completed", "completed_with_errors", "failed", "canceled", "interrupted"}
-_MAX_CHUNK_CELLS = 144
+# A cell per chunk up to this many (they still fit at a few pixels). Past it a cell holds a group
+# and the strip under the grid shows the selected group: both about the square root of the total,
+# so neither level is a crowd over a handful.
+_MAX_CHUNK_CELLS = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,13 +20,18 @@ class ChunkGroups:
     first_running: int | None = None
 
 
+def _nice(n: int) -> int:
+    """The smallest of 1, 2, 5, 10, 20, 50… that is at least `n`."""
+    scale = 10 ** (len(str(max(1, n))) - 1)
+    return next(step * scale for step in (1, 2, 5, 10) if step * scale >= n)
+
+
 def group_chunks(states: bytes | None, total: int) -> ChunkGroups | None:
     """Summarize a single engine snapshot in source order, using its dense chunk indices."""
     if states is None or total <= 0 or len(states) > total:
         return None
-    required = (total + _MAX_CHUNK_CELLS - 1) // _MAX_CHUNK_CELLS
-    scale = 10 ** (len(str(required)) - 1)
-    per_cell = next(step * scale for step in (1, 2, 5, 10) if step * scale >= required)
+    per_cell = 1 if total <= _MAX_CHUNK_CELLS else max(
+        _nice(math.isqrt(total - 1) + 1), _nice(-(-total // _MAX_CHUNK_CELLS)))
     groups = []
     first_running = None
     for start in range(0, total, per_cell):

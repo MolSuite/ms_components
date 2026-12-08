@@ -56,7 +56,7 @@ def test_six_chunks_stay_in_source_order_across_retries():
 
 
 @pytest.mark.parametrize(("total", "per_cell", "cells"), [
-    (100, 1, 100), (1_000, 10, 100), (36_160, 500, 73), (10_000_000, 100_000, 100),
+    (100, 1, 100), (1_000, 1, 1_000), (1_001, 50, 21), (36_160, 200, 181), (10_000_000, 10_000, 1_000),
 ])
 def test_grouping_covers_known_total_even_when_the_source_has_more_to_feed(total, per_cell, cells):
     groups = group_chunks(bytes([2, 0, 3, 1, 2, 1]), total)
@@ -68,8 +68,8 @@ def test_grouping_covers_known_total_even_when_the_source_has_more_to_feed(total
 def test_grouped_grid_renders_partial_completion_and_both_markers(monkeypatch):
     app = QApplication.instance() or QApplication([])
     grid = ChunkGrid()
-    grid.resize(500, 420)
-    states = b"\x02" * 500 + b"\x03" + bytes(35_499) + b"\x03\x01" + b"\x02" * 80
+    grid.resize(600, 640)  # 181 cells of 200 chunks at the largest size
+    states = b"\x02" * 200 + b"\x03" + bytes(35_799) + b"\x03\x01" + b"\x02" * 80
     groups = group_chunks(states, 36_160)
     grid.set_groups(groups)
     image = grid.grab().toImage()
@@ -83,11 +83,11 @@ def test_grouped_grid_renders_partial_completion_and_both_markers(monkeypatch):
     assert pixel(1, 18, 29) == pending.rgb()
     assert pixel(1, 27, 9) == failed.rgb()
     assert pixel(1, 1, 18) == pending.rgb()
-    assert pixel(72, 18, 8) == pending.rgb()
-    assert pixel(72, 18, 29) == done.rgb()
-    assert pixel(72, 1, 18) == running.rgb()
-    assert pixel(72, 34, 18) == running.rgb()
-    assert pixel(72, 27, 9) == failed.rgb()
+    assert pixel(180, 18, 8) == pending.rgb()
+    assert pixel(180, 18, 29) == done.rgb()
+    assert pixel(180, 1, 18) == running.rgb()
+    assert pixel(180, 34, 18) == running.rgb()
+    assert pixel(180, 27, 9) == failed.rgb()
     rect = grid._geometry[-1][0]
     point = rect.center().toPoint()
     shown = []
@@ -118,7 +118,7 @@ def test_chunk_grid_waits_for_a_consistent_total_and_rebuilds_on_a_total_change(
 
     monkeypatch.setattr("ms_components.ms_monitor.models.group_chunks", unexpected_scan)
     detail._show_grid(job)
-    assert detail._grid.groups is job.chunk_groups and "up to 500 chunks" in detail._grid_meta.text()
+    assert detail._grid.groups is job.chunk_groups and "up to 200 chunks" in detail._grid_meta.text()
 
 
 def test_chunk_detail_follows_running_work_and_keeps_manual_selection_and_scroll():
@@ -135,19 +135,19 @@ def test_chunk_detail_follows_running_work_and_keeps_manual_selection_and_scroll
 
     detail = JobDetail()
     detail._chunk_scroll.resize(500, 135)
-    detail.set_job(snapshot(945))
+    detail.set_job(snapshot(990))
     grid, scroll = detail._grid, detail._chunk_scroll
     visible = scroll.grid
     bar = scroll.verticalScrollBar()
-    assert detail._chunk_detail.isVisibleTo(detail) and grid.selected == 1
+    assert detail._chunk_detail.isVisibleTo(detail) and grid.selected == 4
     assert detail._follow_chunks.isChecked() and bar.value() > 0
-    assert visible.first + visible.selected == 945
+    assert visible.first + visible.selected == 990
     assert visible.groups.counts[visible.selected] == (0, 1, 0, 0)
 
-    detail.set_job(snapshot(2_450))
-    assert grid.selected == 4 and visible.first + visible.selected == 2_450
+    detail.set_job(snapshot(2_590))
+    assert grid.selected == 12 and visible.first + visible.selected == 2_590
     stable_top = bar.value()
-    detail.set_job(snapshot(2_451))
+    detail.set_job(snapshot(2_591))
     assert bar.value() == stable_top
     cursor = QPoint(20, 20)
     wheel = QWheelEvent(QPointF(cursor), QPointF(visible.mapToGlobal(cursor)), QPoint(), QPoint(0, 120),
@@ -155,23 +155,23 @@ def test_chunk_detail_follows_running_work_and_keeps_manual_selection_and_scroll
     app.sendEvent(visible, wheel)
     manual_top = bar.value()
     assert manual_top < stable_top and not detail._follow_chunks.isChecked()
-    detail.set_job(snapshot(2_452))
-    assert grid.selected == 4 and bar.value() == manual_top
+    detail.set_job(snapshot(2_592))
+    assert grid.selected == 12 and bar.value() == manual_top
 
     point = grid._geometry[5][0].center()
     mouse = QMouseEvent(QEvent.Type.MouseButtonRelease, point, QPointF(grid.mapToGlobal(point.toPoint())),
                         Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
     app.sendEvent(grid, mouse)
-    assert grid.selected == 5 and detail._chunk_range.text() == "Chunks 2,501–3,000"
-    assert visible._cell_tooltip(0).startswith("Chunk 2,501\n0 done · 0 assigned · 1 pending")
+    assert grid.selected == 5 and detail._chunk_range.text() == "Chunks 1,001–1,200"
+    assert visible._cell_tooltip(0).startswith("Chunk 1,001\n0 done · 0 assigned · 1 pending")
     bar.triggerAction(QAbstractSlider.SliderToMaximum)
     bottom = bar.value()
     detail.set_job(snapshot(8_000))
     assert grid.selected == 5 and bar.value() == bottom
-    assert visible._cell_tooltip(len(visible.groups.counts) - 1).startswith("Chunk 3,000\n")
+    assert visible._cell_tooltip(len(visible.groups.counts) - 1).startswith("Chunk 1,200\n")
 
     detail._follow_chunks.click()
-    assert grid.selected == 16 and visible.first + visible.selected == 8_000
+    assert grid.selected == 40 and visible.first + visible.selected == 8_000
     assert reads and all(0 < part.stop - part.start < 500 for part in reads)
 
     detail.set_job(_job(job_id="small", chunks_total=6, chunk_states=bytes(6)))
@@ -182,10 +182,12 @@ def test_chunk_detail_shows_whole_group_when_it_fits():
     QApplication.instance() or QApplication([])
     detail = JobDetail()
     detail._chunk_scroll.resize(500, 135)
-    detail.set_job(_job(chunks_total=1_000, chunk_states=b"\x00\x01\x03"))
+    detail.set_job(_job(chunks_total=1_001, chunk_states=b"\x00\x01\x03"))
     scroll = detail._chunk_scroll
+    scroll.resize(500, 135)  # showing the strip laid it out narrow (hidden: no resize event)
+    scroll._refresh()
     assert scroll.verticalScrollBar().maximum() == 0
-    assert len(scroll.grid.groups.counts) == 10
+    assert len(scroll.grid.groups.counts) == 50
     assert scroll.grid._cell_tooltip(2).startswith("Chunk 3\n0 done · 0 assigned · 0 pending · 1 failed")
 
 
