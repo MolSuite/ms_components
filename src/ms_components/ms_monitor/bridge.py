@@ -116,8 +116,7 @@ class MolSuiteMonitorBridge(QObject):
         return self._poller.current_snapshot
 
     def select_job(self, job_id: str | None) -> None:
-        """The job whose tasks in flight and chunk states the next polls bring
-        (`JobMonitorState.tasks`, `JobMonitorState.chunk_states`): one at a time."""
+        """The job whose tasks in flight and chunk states (including groups) the next polls bring."""
         if self._poller.selected != job_id:
             self._poller.selected = job_id
             self.request_refresh()

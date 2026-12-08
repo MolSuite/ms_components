@@ -5,7 +5,7 @@ apart) and the time left at the speed of the last minutes. Active jobs come firs
 """
 from __future__ import annotations
 
-from dataclasses import replace
+from copy import copy
 
 from PySide6.QtCore import QEasingCurve, Property, QPropertyAnimation, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPalette, QPen
@@ -218,7 +218,7 @@ class _JobRow(QStyledItemDelegate):
         if total and bar.width() > 0:
             done = bar.width() * min(1.0, job.chunks_done / total)
             gone = bar.width() * min(1.0, job.chunks_failed / total)
-            p.setBrush(QColor(P["ok"]) if job.status.startswith("completed") else accent if job.status == "running" else muted)
+            p.setBrush(QColor(P["ok"]))  # done is green everywhere: the status is the badge's
             p.drawRoundedRect(QRectF(bar.left(), bar.top(), done, bar.height()), 2, 2)
             p.setBrush(QColor(P["error"]))
             p.drawRect(QRectF(bar.left() + done, bar.top(), gone, bar.height()))
@@ -231,8 +231,10 @@ def _with_what_they_wait_for(jobs: list[JobMonitorState]) -> list[JobMonitorStat
     said = []
     for job in jobs:
         names = [going[key] for key in job.after if key in going and key != job.job_id]
-        waits = job.status == "waiting" and names and not job.note
-        said.append(replace(job, note="waits for " + ", ".join(dict.fromkeys(names))) if waits else job)
+        if job.status == "waiting" and names and not job.note:
+            job = copy(job)  # Keep the chunk groups already prepared by the poller.
+            job.note = "waits for " + ", ".join(dict.fromkeys(names))
+        said.append(job)
     return said
 
 

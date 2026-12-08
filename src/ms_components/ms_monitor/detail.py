@@ -1,19 +1,13 @@
-"""The selected job: a header, four numbers (ETA, progress, throughput, failures), a cell per
-chunk, and tabs: its summary, its tasks in flight, its failures, and what its tasks do.
-
-The grid shows at most `GRID_MAX` chunks of `JobMonitorState.chunk_states`, a cell each,
-column by column. Past that it is a window: when the furthest chunk that began reaches the
-window's end, the window moves `GRID_STEP` on, and what it left behind (and what is still ahead)
-is said as counts above it, so the cells keep moving while the counts stay exact.
-"""
+"""The selected job: its KPIs, grid of chunk ranges, and detail tabs."""
 from __future__ import annotations
 
 from datetime import datetime
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPalette, QPen
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractScrollArea,
     QApplication,
     QFrame,
     QGridLayout,
@@ -24,6 +18,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStyle,
     QStyledItemDelegate,
@@ -35,19 +30,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ms_components.ms_monitor.formatting import format_duration, format_speed
+from ms_components.ms_monitor.formatting import format_duration, format_speed, plural
 from ms_components.ms_monitor.jobs import badge_of, status_color
-from ms_components.ms_monitor.models import FailureState, JobMonitorState, TaskMonitorState
+from ms_components.ms_monitor.models import ChunkGroups, FailureState, JobMonitorState, TaskMonitorState
 from ms_components.ms_monitor.palette import P
 from ms_components.theme import font
 
 SLOW = 2.5  # a task that has run this many times what its chunks take on average reads as slow
-GRID_MAX = 1000  # cells at most
-GRID_STEP = 500  # how far the window moves when the work reaches its end
 
-# ms_flow's chunk byte: 0 pending, 1 running, 2 done, 3 failed
-_STATES = ("pending", "running", "done", "failed")
-_LEGEND = (2, 1, 3, 0)  # the order they are said in
+# ms_flow's chunk byte: 0 pending, 1 assigned (in a task, or its result on the way), 2 done, 3 failed.
+# "assigned", not "running": what runs is a task (`tasks_running`, "executing"), and one carries
+# several chunks, whose results also stay assigned until delivered.
+_STATES = ("pending", "assigned", "done", "failed")
+_LEGEND = (2, 1, 0, 3)
+_CHUNK_COUNTS = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
 
 
 def reason(text: str) -> str:
@@ -73,74 +69,255 @@ def _swatch(color: QColor | str, text: str) -> str:
     return f"<span style='color:{QColor(color).name()}'>■</span>&nbsp;{text}"
 
 
-def grid_window(states: bytes, start: int) -> int:
-    """The first chunk the grid shows, from the one it showed: it only moves on, `GRID_STEP` at
-    a time, once the furthest chunk that began reaches the end of `GRID_MAX` cells."""
-    n = len(states)
-    if n <= GRID_MAX:
-        return 0
-    head = len(states.rstrip(b"\x00"))  # past the furthest chunk that is not pending
-    while head >= start + GRID_MAX and start + GRID_MAX < n:
-        start += GRID_STEP
-    return min(start, n - GRID_MAX)
-
-
-def counts(states: bytes) -> list[int]:
-    """How many chunks are in each state, by chunk byte."""
-    return [states.count(value) for value in range(4)]
-
-
-def layout_cells(n: int, width: int, height: int) -> tuple[int, int, int]:
-    """`(cell px, gap px, rows)`: the biggest cells, 22 px down to 4, that fit `n` column by column."""
-    for size in range(22, 3, -1):
-        gap = 2 if size >= 10 else 1
+def layout_cells(n: int, width: int, height: int, max_size: int = 22) -> tuple[int, int, int]:
+    """Return the largest cell size, gap and number of columns that fit."""
+    for size in range(max_size, 3, -1):
+        gap = 4 if size > 22 else 2 if size >= 10 else 1
         pitch = size + gap
         rows, cols = max(1, (height + gap) // pitch), max(1, (width + gap) // pitch)
         if rows * cols >= n:
-            return size, gap, rows
-    return 4, 1, max(1, (height + 1) // 5)
+            return size, gap, cols
+    return 4, 1, max(1, (width + 1) // 5)
 
 
 class ChunkGrid(QWidget):
-    """A rounded cell per chunk of the window, filled column by column."""
+    """Fixed chunk ranges in source order, with completion drawn from the bottom up."""
 
-    def __init__(self, parent=None):
+    group_clicked = Signal(int)
+
+    def __init__(self, parent=None, *, cell_size: int | None = None):
         super().__init__(parent)
         self.setMinimumHeight(80)
         self.setMouseTracking(True)
-        self.cells, self.first = b"", 0  # the window's bytes, and the chunk number of its first
+        self.groups: ChunkGroups | None = None
+        self.first = 0
+        self.selected: int | None = None
+        self._cell_size = cell_size
+        self._offset = 0
+        self._geometry: list[tuple[QRectF, QPainterPath, QPainterPath]] = []
+        self._pitch, self._columns = 1, 1
 
-    def set_cells(self, cells: bytes, first: int) -> None:
-        if (cells, first) != (self.cells, self.first):
-            self.cells, self.first = cells, first
+    def set_groups(self, groups: ChunkGroups | None, *, first: int = 0, offset: int = 0) -> None:
+        previous = self.groups
+        if groups == previous and first == self.first and offset == self._offset:
+            return
+        self.groups = groups
+        self.first = first
+        self._offset = offset
+        if groups is None or previous is None or (groups.total, groups.per_cell) != (previous.total, previous.per_cell):
+            self._layout()
+        interactive = groups is not None and groups.per_cell > 1
+        if interactive != (previous is not None and previous.per_cell > 1):
+            self.setCursor(Qt.PointingHandCursor if interactive else Qt.ArrowCursor)
+            self.setFocusPolicy(Qt.StrongFocus if interactive else Qt.NoFocus)
+        self.update()
+        self._refresh_tooltip()
+
+    def _refresh_tooltip(self) -> None:
+        """An open tooltip says the counts of this poll, not of when it opened."""
+        if not (QToolTip.isVisible() and self.underMouse()):
+            return
+        pos = self.mapFromGlobal(QCursor.pos())
+        at = self._cell_at(pos)
+        if at is not None:
+            QToolTip.showText(QCursor.pos(), self._cell_tooltip(at), self)
+
+    def select(self, at: int | None) -> None:
+        if at != self.selected:
+            self.selected = at
             self.update()
 
-    def paintEvent(self, _):
-        if not self.cells:
-            return
-        size, gap, rows = layout_cells(len(self.cells), self.width(), self.height())
-        pitch, radius = size + gap, 2.0 if size >= 8 else 0.5
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        colors = _colors()
-        for value in range(4):  # one brush per state
-            p.setBrush(colors[value])
-            for at, state in enumerate(self.cells):
-                if state == value:
-                    p.drawRoundedRect(QRectF(at // rows * pitch, at % rows * pitch, size, size), radius, radius)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout()
 
-    def mouseMoveEvent(self, event):
-        if not self.cells:
+    def _layout(self) -> None:
+        self._geometry.clear()
+        if self.groups is None:
             return
-        size, gap, rows = layout_cells(len(self.cells), self.width(), self.height())
-        pitch = size + gap
-        x, y = int(event.position().x()) // pitch, int(event.position().y()) // pitch
-        at = x * rows + y
-        if y >= rows or not 0 <= at < len(self.cells):
+        n = len(self.groups.counts)
+        if self._cell_size is None:
+            size, gap, self._columns = layout_cells(n, self.width(), self.height(), 36 if self.groups.per_cell > 1 else 22)
+        else:
+            size, gap = self._cell_size, 2
+            self._columns = max(1, (self.width() + gap) // (size + gap))
+        self._pitch = size + gap
+        radius = min(4.0, size / 4)
+        for at in range(n):
+            row, column = divmod(at, self._columns)
+            rect = QRectF(column * self._pitch, row * self._pitch, size, size)
+            body, border = QPainterPath(), QPainterPath()
+            body.addRoundedRect(rect, radius, radius)
+            border.addRoundedRect(rect.adjusted(1, 1, -1, -1), radius - 1, radius - 1)
+            self._geometry.append((rect, body, border))
+
+    def paintEvent(self, _):
+        if self.groups is None:
+            return
+        p = QPainter(self)
+        p.translate(0, -self._offset)
+        p.setRenderHint(QPainter.Antialiasing)
+        pending_color, running_color, done_color, failed_color = _colors()
+        running_pen = QPen(running_color, 2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(failed_color)
+        for (rect, body, border), (pending, running, done, failed) in zip(self._geometry, self.groups.counts):
+            total = pending + running + done + failed
+            single_failure = total == 1 and failed == 1
+            color = pending_color
+            if done == total:
+                color = done_color
+            elif single_failure:
+                color = failed_color
+            p.fillPath(body, color)
+            if 0 < done < total:
+                fill = rect.height() * done / total
+                p.save()
+                p.setClipRect(QRectF(rect.left(), rect.bottom() - fill, rect.width(), fill))
+                p.fillPath(body, done_color)
+                p.restore()
+            if running:
+                p.strokePath(border, running_pen)
+            if failed and not single_failure:
+                diameter = max(2.0, min(8.0, rect.width() / 4))
+                inset = max(1.0, min(5.0, rect.width() / 7))
+                p.drawEllipse(QRectF(rect.right() - inset - diameter, rect.top() + inset, diameter, diameter))
+        if self.selected is not None and self.selected < len(self._geometry):
+            rect = self._geometry[self.selected][0].adjusted(3, 3, -3, -3)
+            p.setPen(QPen(self.palette().color(QPalette.ColorRole.Text), 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(rect, 2, 2)
+
+    def _cell_at(self, pos) -> int | None:
+        if pos.y() < 0:
+            return None
+        row, column = (pos.y() + self._offset) // self._pitch, pos.x() // self._pitch
+        at = row * self._columns + column
+        if 0 <= column < self._columns and 0 <= at < len(self._geometry):
+            if self._geometry[at][0].toRect().translated(0, -self._offset).contains(pos):
+                return at
+        return None
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.groups is not None and self.groups.per_cell > 1:
+            at = self._cell_at(event.position().toPoint())
+            if at is not None:
+                self.group_clicked.emit(at)
+                return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        moves = {Qt.Key_Left: -1, Qt.Key_Right: 1, Qt.Key_Up: -self._columns, Qt.Key_Down: self._columns}
+        key = event.key()
+        if self.groups is not None and self.groups.per_cell > 1 and key in moves:
+            at = 0 if self.selected is None else self.selected + moves[key]
+            self.group_clicked.emit(max(0, min(at, len(self._geometry) - 1)))
+            return
+        super().keyPressEvent(event)
+
+    def event(self, event):
+        if event.type() != QEvent.Type.ToolTip:
+            return super().event(event)
+        at = self._cell_at(event.pos())
+        if at is not None:
+            rect = self._geometry[at][0].toRect().translated(0, -self._offset)
+            QToolTip.showText(event.globalPos(), self._cell_tooltip(at), self, rect)
+        else:
             QToolTip.hideText()
+        return True
+
+    def _cell_tooltip(self, at: int) -> str:
+        groups = self.groups
+        first = self.first + at * groups.per_cell + 1
+        counts = groups.counts[at]
+        end = first + sum(counts) - 1
+        title = f"Chunk {first:,}" if first == end else f"Chunks {first:,}–{end:,}"
+        stats = " · ".join(f"{counts[state]:,} {_STATES[state]}" for state in _LEGEND)
+        return f"{title}\n{stats}\n{counts[2] / sum(counts):.1%} done"
+
+
+class _ChunkScroll(QAbstractScrollArea):
+    """Scroll the selected range by pixels, keeping only the visible rows in the grid."""
+
+    user_scrolled = Signal()
+    _CELL, _GAP = 18, 2
+    _PITCH = _CELL + _GAP
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setMinimumHeight(80)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setAccessibleName("Individual chunks in selected group")
+        self.grid = ChunkGrid(self.viewport(), cell_size=self._CELL)
+        self.grid.installEventFilter(self)
+        self._states = b""
+        self._start = self._end = 0
+        self._active: int | None = None
+        self._columns, self._height = 1, 1
+        self.verticalScrollBar().setSingleStep(self._PITCH)
+        self.verticalScrollBar().actionTriggered.connect(self._manual_scroll)
+
+    def set_chunks(self, states: bytes, start: int, end: int, active: int | None) -> None:
+        reset = start != self._start
+        self._states, self._start, self._end, self._active = states, start, end, active
+        self._refresh(reset=reset)
+
+    def _refresh(self, *, reset: bool = False) -> None:
+        bar = self.verticalScrollBar()
+        area = self.maximumViewportSize()
+        width, height = max(1, area.width()), max(1, area.height())
+        total = self._end - self._start
+        columns = max(1, (width + self._GAP) // self._PITCH)
+        rows = (total + columns - 1) // columns
+        if rows * self._PITCH - self._GAP > height:
+            width = max(1, width - bar.sizeHint().width())
+            columns = max(1, (width + self._GAP) // self._PITCH)
+            rows = (total + columns - 1) // columns
+        self._columns, self._height = columns, height
+        self.grid.resize(width, height)
+        bar.setPageStep(height)
+        bar.setRange(0, max(0, rows * self._PITCH - self._GAP - height))
+        top = 0 if reset else bar.value()
+        if self._active is not None:
+            y = (self._active - self._start) // columns * self._PITCH
+            if not top <= y <= top + height - self._CELL:
+                centered = y - (height - self._CELL) // 2
+                top = max(0, centered // self._PITCH * self._PITCH)
+        with QSignalBlocker(bar):
+            bar.setValue(top)
+        self._draw()
+
+    def _draw(self) -> None:
+        row, offset = divmod(self.verticalScrollBar().value(), self._PITCH)
+        rows = (offset + self._height + self._PITCH - 1) // self._PITCH
+        first = self._start + row * self._columns
+        last = min(self._end, first + rows * self._columns)
+        if last <= first:
+            self.grid.set_groups(None)
             return
-        QToolTip.showText(event.globalPosition().toPoint(), f"chunk {self.first + at + 1:,}: {_STATES[self.cells[at]]}", self)
+        states = self._states[first:last]
+        counts = tuple(_CHUNK_COUNTS[state] for state in states) + (_CHUNK_COUNTS[0],) * (last - first - len(states))
+        self.grid.set_groups(ChunkGroups(last - first, 1, counts), first=first, offset=offset)
+        active = self._active
+        self.grid.select(active - first if active is not None and first <= active < last else None)
+
+    def _manual_scroll(self) -> None:
+        self._active = None
+        self.user_scrolled.emit()
+
+    def scrollContentsBy(self, dx, dy):
+        self._draw()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Wheel and watched is self.grid:
+            self.wheelEvent(event)
+            return event.isAccepted()
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refresh()
 
 
 class _StackBar(QWidget):
@@ -314,7 +491,7 @@ class JobDetail(QWidget):
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(10)
         self._job: JobMonitorState | None = None
-        self._start: tuple[str | None, int] = (None, 0)  # the grid's window, by job
+        self._chunk_scope: tuple[str, int | None, int] | None = None
         self._error_types = 0
 
         head = _panel(self)
@@ -354,7 +531,7 @@ class JobDetail(QWidget):
         self._trend = _Trend(self._speed)
         self._speed.grid.addWidget(self._trend, 0, 1, 2, 1, Qt.AlignRight | Qt.AlignTop)
         self._failed = _Kpi("Failures", self)
-        for kpi, stretch in ((self._left, 9), (self._progress, 27), (self._speed, 12), (self._failed, 9)):
+        for kpi, stretch in ((self._progress, 27), (self._left, 9), (self._speed, 12), (self._failed, 9)):
             kpi.setFixedHeight(80)
             kpis.addWidget(kpi, stretch)
         box.addLayout(kpis)
@@ -373,21 +550,43 @@ class JobDetail(QWidget):
         grid_head.addStretch(1)
         grid_head.addWidget(self._grid_meta)
         grid_box.addLayout(grid_head)
-        self._before = _muted("", 11.5)
-        self._before.setTextFormat(Qt.RichText)
-        grid_box.addWidget(self._before)
         self._grid = ChunkGrid(grid_panel)
-        grid_box.addWidget(self._grid, 1)
+        self._grid.setAccessibleName("Chunk groups")
+        self._grid.group_clicked.connect(self._select_chunk_group)
+        grid_box.addWidget(self._grid, 2)
         self._grid_note = _muted("", 11.5)
         self._grid_note.setWordWrap(True)
         grid_box.addWidget(self._grid_note, 1)
-        foot = QHBoxLayout()
-        self._after = _muted("", 11.5)
-        self._grid_legend = _muted("", 11.5)
-        foot.addWidget(self._after)
-        foot.addStretch(1)
-        foot.addWidget(self._grid_legend)
-        grid_box.addLayout(foot)
+        self._chunk_detail = QWidget(grid_panel)
+        detail_box = QVBoxLayout(self._chunk_detail)
+        detail_box.setContentsMargins(0, 0, 0, 0)
+        detail_box.setSpacing(6)
+        divider = QFrame(self._chunk_detail)
+        divider.setFixedHeight(1)
+        divider.setStyleSheet("background: palette(mid);")
+        detail_box.addWidget(divider)
+        detail_head = QHBoxLayout()
+        self._chunk_range = _muted()
+        self._follow_chunks = QPushButton("Follow progress", self._chunk_detail)
+        self._follow_chunks.setCheckable(True)
+        self._follow_chunks.setChecked(True)
+        self._follow_chunks.setStyleSheet("QPushButton:checked { color: palette(highlight); border-color: palette(highlight); }")
+        self._follow_chunks.clicked.connect(self._refresh_chunk_follow)
+        detail_head.addWidget(self._chunk_range, 1)
+        detail_head.addWidget(self._follow_chunks)
+        detail_box.addLayout(detail_head)
+        self._chunk_scroll = _ChunkScroll(self._chunk_detail)
+        self._chunk_scroll.user_scrolled.connect(self._pause_chunk_follow)
+        detail_box.addWidget(self._chunk_scroll, 1)
+        grid_box.addWidget(self._chunk_detail, 1)
+
+        self._grid_legend = _muted()
+        self._grid_legend.setTextFormat(Qt.RichText)
+        self._grid_legend.setAlignment(Qt.AlignRight | Qt.AlignBottom)
+        self._grid_legend.setWordWrap(True)
+        self._grid_legend.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._grid_legend.setFixedHeight(30)
+        grid_box.addWidget(self._grid_legend)
 
         side = _panel(work)
         side_box = QVBoxLayout(side)
@@ -407,6 +606,7 @@ class JobDetail(QWidget):
         running_box.setContentsMargins(4, 6, 4, 0)
         running_box.setSpacing(4)
         self._tab_meta = _muted("", 11.5)
+        self._tab_meta.setToolTip('Moving average of the tasks that ended')
         self._tab_meta.setTextFormat(Qt.RichText)
         self._tab_meta.setFixedHeight(18)
         running_box.addWidget(self._tab_meta)
@@ -453,7 +653,7 @@ class JobDetail(QWidget):
         self._work.setContentsMargins(6, 8, 6, 8)
         self._work.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._tabs.addTab(self._summary, "Summary")
-        self._tabs.addTab(self._running, "Running")
+        self._tabs.addTab(self._running, "Tasks")
         self._tabs.addTab(errors, "Errors")
         self._tabs.addTab(self._work, "Task")
         self._tabs.addTab(self._steps, "Steps")
@@ -482,7 +682,7 @@ class JobDetail(QWidget):
             self._show_grid(None)
             self._tasks.clear()
             self._task_rows = []
-            self._tabs.setTabText(self._tabs.indexOf(self._running), "Running")
+            self._tabs.setTabText(self._tabs.indexOf(self._running), "Tasks")
             self._tab_meta.setText("")
             self.set_failures([], 0)
             self._set_work(None)
@@ -513,17 +713,17 @@ class JobDetail(QWidget):
             self._left.set("…", "calculating", hue)
         else:
             self._left.set(format_duration(left), f"≈ {_clock(left)} · 5-min rate", hue)
-        pct = 100.0 * job.chunks_settled / total if total else job.progress
-        accent = _pal().color(QPalette.ColorRole.Highlight).name()
+        pct = job.progress_percent
+        done_hue = P["ok"]
         # What the chunks hold, in the application's unit, under the chunks every job has.
         held = (f"{job.items_done:,}" + (f" / {job.items_total:,}" if job.items_total else "") + f" {job.items_unit}"
                 if job.items_unit else "")
-        self._progress.set(f"{job.chunks_done:,} / {total:,}" if total else f"{job.chunks_done:,}", held, accent,
+        self._progress.set(f"{job.chunks_done:,} / {total:,}" if total else f"{job.chunks_done:,}", held, done_hue,
                            unit="chunks" if job.items_unit else "")
         self._pct.setText(f"{pct:.1f}%" if pct < 10 else f"{pct:.0f}%")
-        self._pct.setStyleSheet(f"color:{accent}; font-weight:650; font-size:12px;")
+        self._pct.setStyleSheet(f"color:{done_hue}; font-weight:650; font-size:12px;")
         colors = _colors()
-        said = [(job.chunks_done, 2, "done"), (job.chunks_running, 1, "running"), (job.chunks_failed, 3, "failed"),
+        said = [(job.chunks_done, 2, "done"), (job.chunks_running, 1, "assigned"), (job.chunks_failed, 3, "failed"),
                 (pending, 0, "pending")]
         self._legend.setText("&nbsp;&nbsp;&nbsp;".join(_swatch(colors[at], f"{many:,} {what}") for many, at, what in said if many))
         self._bar.parts = (job.chunks_done, job.chunks_running, job.chunks_failed, pending)
@@ -537,9 +737,9 @@ class JobDetail(QWidget):
             items = items.replace("/", f" {job.items_unit}/") if "/" in items else f"{items} {job.items_unit}/min"
             sub = items + (" · mean" if job.is_terminal else "")
         else:
-            cpu = f" · {job.cpu_used:,} CPUs" if job.cpu_used else ""
-            sub = f"{job.tasks_running:,} tasks{cpu}" if not job.is_terminal else "mean over the run"
-        self._speed.set(number, sub, accent, unit=f"chunks/{unit}" if unit else "")
+            cpu = f" · {plural(job.cpu_used, 'CPU')}" if job.cpu_used else ""
+            sub = f"{job.tasks_running:,} executing{cpu}" if not job.is_terminal else "mean over the run"
+        self._speed.set(number, sub, None, unit=f"chunks/{unit}" if unit else "")
         self._trend.values = job.throughput_history
         self._trend.update()
         self._set_failed_kpi()
@@ -578,7 +778,7 @@ class JobDetail(QWidget):
             end = job.finished_at or datetime.now()
             said.append(f"started {job.started_at:%H:%M} · elapsed {format_duration((end - job.started_at).total_seconds())}")
         if not job.is_terminal and job.tasks_running:
-            said.append(f"{job.tasks_running:,} tasks" + (f" · {job.cpu_used:,} CPUs" if job.cpu_used else ""))
+            said.append(plural(job.tasks_running, "task") + " executing" + (f" · {plural(job.cpu_used, 'CPU')}" if job.cpu_used else ""))
         if job.note and not job.is_terminal:
             said.append(job.note)
         if job.unreachable and not job.is_terminal:
@@ -588,40 +788,68 @@ class JobDetail(QWidget):
         return " · ".join(said)
 
     def _show_grid(self, job: JobMonitorState | None) -> None:
-        states = None if job is None else job.chunk_states
-        self._grid.setVisible(states is not None)
-        self._grid_note.setVisible(states is None)
-        colors = _colors()
-        if states is None:
-            self._grid.set_cells(b"", 0)
-            self._grid_meta.setText("" if job is None else f"{job.chunks_total:,} chunks")
-            self._grid_note.setText("" if job is None else "A cell per chunk is kept only while the job runs in this session.")
-            self._before.setText("")
-            self._after.setText("")
+        groups = None if job is None else job.chunk_groups
+        scope = None
+        if groups is not None and groups.per_cell > 1 and job.chunk_states is not None:
+            scope = (job.job_id, job.engine_id, groups.per_cell)
+        selected = self._grid.selected
+        if scope != self._chunk_scope or (scope is not None and selected is not None and selected >= len(groups.counts)):
+            self._grid.select(None)
+            self._follow_chunks.setChecked(True)
+            self._chunk_scroll.set_chunks(b"", 0, 0, None)
+        self._chunk_scope = scope
+        self._grid.set_groups(groups)
+        self._grid.setVisible(groups is not None)
+        self._grid_note.setVisible(groups is None)
+        self._show_chunk_detail(job)
+        if groups is None:
+            meta, note = "", ""
+            if job is not None:
+                meta = plural(job.chunks_total, "chunk")
+                if job.chunk_states is None:
+                    note = "Chunk positions are available while the job runs in this session."
+                else:
+                    meta = "Updating total" if job.chunks_total else "Total unknown"
+                    note = "Waiting for the chunk total."
+            self._grid_meta.setText(meta)
+            self._grid_note.setText(note)
             self._grid_legend.setText("")
+            self._grid_legend.setToolTip("")
             return
-        states = bytes(states) + bytes(max(0, job.chunks_total - len(states)))  # not given yet: pending
-        held_for, start = self._start
-        start = grid_window(states, start if held_for == job.job_id else 0)
-        self._start = (job.job_id, start)
-        end = min(len(states), start + GRID_MAX)
-        self._grid.set_cells(states[start:end], start)
-        self._grid_meta.setText(f"{len(states):,} chunks · 1 cell = 1 chunk"
-                                + (f" · showing {start + 1:,}–{end:,}" if len(states) > GRID_MAX else ""))
-        self._before.setText(self._said(states[:start], f"before {start + 1:,}", colors))
-        self._before.setVisible(start > 0)
-        self._after.setText(self._said(states[end:], "after", colors))
-        self._grid_legend.setText("&nbsp;&nbsp;&nbsp;".join(_swatch(colors[at], _STATES[at]) for at in (0, 2, 1, 3)))
+        scale = "1 chunk" if groups.per_cell == 1 else f"up to {groups.per_cell:,} chunks"
+        self._grid_meta.setText(f"{plural(groups.total, 'chunk')} · 1 cell = {scale}")
+        totals = tuple(map(sum, zip(*groups.counts)))
+        colors = _colors()
+        labels = {at: f"{totals[at]:,} {_STATES[at]}" for at in _LEGEND}
+        self._grid_legend.setText(" &nbsp; ".join(f"<nobr>{_swatch(colors[at], labels[at])}</nobr>" for at in _LEGEND))
+        self._grid_legend.setToolTip(" · ".join(labels.values()))
 
-    @staticmethod
-    def _said(states: bytes, where: str, colors: list[QColor]) -> str:
-        """`+1,000 done · +200 failed` of the chunks out of the window."""
-        if not states:
-            return ""
-        many = counts(states)
-        return f"{where}: " + "&nbsp;&nbsp;".join(
-            f"<span style='color:{colors[at].name() if at else 'palette(placeholder-text)'}'>+{many[at]:,} {_STATES[at]}</span>"
-            for at in _LEGEND if many[at])
+    def _select_chunk_group(self, at: int) -> None:
+        if at == self._grid.selected:
+            return
+        self._pause_chunk_follow()
+        self._grid.select(at)
+        self._refresh_chunk_follow()
+
+    def _pause_chunk_follow(self) -> None:
+        self._follow_chunks.setChecked(False)
+
+    def _refresh_chunk_follow(self) -> None:
+        self._show_chunk_detail(self._job)
+
+    def _show_chunk_detail(self, job: JobMonitorState | None) -> None:
+        visible = job is not None and self._chunk_scope is not None
+        self._chunk_detail.setVisible(visible)
+        if not visible:
+            return
+        groups = self._grid.groups
+        active = groups.first_running if self._follow_chunks.isChecked() else None
+        at = active // groups.per_cell if active is not None else self._grid.selected or 0
+        self._grid.select(at)
+        start = at * groups.per_cell
+        end = min(start + groups.per_cell, groups.total)
+        self._chunk_range.setText(f"Chunks {start + 1:,}–{end:,}")
+        self._chunk_scroll.set_chunks(job.chunk_states, start, end, active)
 
     def _set_tasks(self, job: JobMonitorState) -> None:
         tasks = job.tasks
@@ -661,11 +889,11 @@ class JobDetail(QWidget):
             if tip != old_tip:
                 item.setToolTip(0, tip)
         self._task_rows = rows
-        self._tabs.setTabText(self._tabs.indexOf(self._running), f"Running  {len(tasks)}" if tasks else "Running")
+        self._tabs.setTabText(self._tabs.indexOf(self._running), f"Tasks  {len(tasks)}" if tasks else "Tasks")
         carried = sum(task.chunks for task in tasks)
-        said = [f"{len(tasks):,} task{'s' * (len(tasks) != 1)}" + (f" · {carried:,} chunks" if carried != len(tasks) else "")] if tasks else []
+        said = [plural(len(tasks), "task") + " executing" + (f" · {plural(carried, 'chunk')}" if carried != len(tasks) else "")] if tasks else []
         if each:
-            said.append(f"a chunk ≈ {_took(each)} (moving average of the tasks that ended)")
+            said.append(f"a chunk ≈ {_took(each)}")
         if slow:
             said.append(f"<span style='color:{warn.name()}'>⚠ {slow} slow</span>")
         self._tab_meta.setText(" · ".join(said))
@@ -762,8 +990,9 @@ class JobDetail(QWidget):
             format_speed(job.throughput_eps) + (f" · {format_speed(job.items_eps)} {job.items_unit}" if job.items_unit else "")
             + ("" if job.is_terminal else " · last 5 min"),
             *_used(job, (end - job.started_at).total_seconds() if job.started_at else 0.0),
-            f"{job.tasks_running:,} tasks · {job.cpu_used:,} CPUs" if not job.is_terminal else "—",
-            f"{self._error_types:,} types" if self._error_types else "none",
+            f"{plural(job.tasks_running, 'task')} executing · {plural(job.chunks_running, 'chunk')} assigned · "
+            f"{plural(job.cpu_used, 'CPU')}" if not job.is_terminal else "—",
+            plural(self._error_types, "type") if self._error_types else "none",
         )
         for key, value in zip(self._FACTS, values):
             self._fact[key].setText(value)
@@ -810,7 +1039,7 @@ def _queue_used(queue: dict, memory: str) -> tuple[str, str, str]:
     return memory, cpu, "—"
 
 
-__all__ = ["ChunkGrid", "GRID_MAX", "GRID_STEP", "JobDetail", "counts", "grid_window", "layout_cells", "reason"]
+__all__ = ["ChunkGrid", "JobDetail", "layout_cells", "reason"]
 
 
 def _html(text: str) -> str:

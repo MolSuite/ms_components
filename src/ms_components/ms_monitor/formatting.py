@@ -3,6 +3,11 @@ from __future__ import annotations
 from datetime import datetime
 
 
+def plural(n: int, word: str) -> str:
+    """`1 job`, `2 jobs`: English words that take an `s`."""
+    return f"{n:,} {word}{'s' * (n != 1)}"
+
+
 def format_speed(eps: float) -> str:
     """Chunks per second, or per minute below one a second."""
     eps = max(0.0, eps)

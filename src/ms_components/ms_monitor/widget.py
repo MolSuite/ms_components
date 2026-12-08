@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from ms_components.ms_monitor.detail import JobDetail
-from ms_components.ms_monitor.formatting import format_relative_time
+from ms_components.ms_monitor.formatting import format_relative_time, plural
 from ms_components.ms_monitor.jobs import JobList
 from ms_components.ms_monitor.models import ProjectMonitorState
 from ms_components.ms_monitor.palette import P
@@ -76,7 +76,6 @@ class MolSuiteMonitorWidget(QWidget):
         self._status_filter = QComboBox(self)
         self._status_filter.addItem("All statuses", "all")
         self._refresh_button = QPushButton("Resync", self)
-        self._refresh_button.setObjectName("primary")
         self._cancel_button = QPushButton("Cancel", self)
         self._cancel_button.setObjectName("danger")
         self._cancel_button.setToolTip("Cancel the selected job")
@@ -155,7 +154,6 @@ class MolSuiteMonitorWidget(QWidget):
         qss = f"""
             QFrame#panel {{ background: palette(base); border: 1px solid palette(mid); border-radius: 8px; }}
             QSplitter::handle {{ background: transparent; }}
-            QPushButton#primary {{ color: palette(highlight); border: 1px solid palette(highlight); border-radius: 6px; padding: 0 12px; }}
             QPushButton#danger {{ color: {P["error"]}; }}
             QPushButton#danger:disabled {{ color: palette(placeholder-text); }}
             QPushButton#xchip {{ color: palette(placeholder-text); background: transparent; border: 1px solid palette(mid);
@@ -267,7 +265,7 @@ class MolSuiteMonitorWidget(QWidget):
 
         self._title_label.setText(snapshot.project_name or snapshot.project_id or "Active project")
         by_status = Counter(job.status.replace("_", " ") for job in snapshot.jobs)
-        said = f"{len(snapshot.jobs)} jobs" + (": " + " · ".join(f"{n} {s}" for s, n in by_status.most_common()) if by_status else "")
+        said = plural(len(snapshot.jobs), "job") + (": " + " · ".join(f"{n} {s}" for s, n in by_status.most_common()) if by_status else "")
         executors = sorted({job.executor for job in snapshot.jobs if job.executor and not job.is_terminal})
         path = f"{snapshot.project_path} · " if snapshot.project_path else ""
         self._summary_label.setText(path + said + (f" · on {', '.join(executors)}" if executors else ""))
