@@ -107,18 +107,22 @@ def test_infinite_scroll_replaces_old_pages_and_counts_once(db, monkeypatch):
 
 
 def test_refresh_preserving_view_reads_off_the_gui_thread(db, monkeypatch):
-    """Even with the page's cursor at hand: a fresh read may first open the source's index."""
+    """Even with the page's cursor at hand: a fresh read may first open the source's index. The
+    rows on screen stay and nothing covers them (a running job's counts refresh every tick)."""
     import threading
     app = QApplication.instance() or QApplication(["ms-table-window-test"])
     view = SmartTableView(db, _config())
+    view.show()
     _settle(app)
     fetch, threads = view._builder.fetch_window_after, []
     monkeypatch.setattr(view._builder, "fetch_window_after",
                         lambda cursor: threads.append(threading.current_thread()) or fetch(cursor))
     view.refresh_preserving_view()
+    assert not view._loading_overlay.isVisible()
     _settle(app)
     assert threads and threading.main_thread() not in threads
     assert view._model.loaded_count == PAGE and not view._loading_overlay.isVisible()
+    view.close()
 
 
 @pytest.mark.parametrize("height", [820, 1820])

@@ -576,12 +576,12 @@ class SmartTableView(QWidget):
                 self._table.horizontalScrollBar().setValue(horizontal_scroll)
 
             # Off the GUI thread even with the page's own cursor: a fresh read may have to open the
-            # source's index first. The rows on screen stay; the overlay is a strip over them.
+            # source's index first. The rows on screen stay, so no overlay hides them: only their
+            # values change (a running job's counts). An empty table still says it is loading.
             builder = self._builder
-            self._jump(lambda: builder.fetch_window_after(cursor) if cursor is not False
-                       else builder.fetch_window_at(page_index), show)
-            strip = self._loading_overlay
-            strip.setGeometry(0, 0, self._table.viewport().width(), strip.sizeHint().height() + 8)
+            self._run_async(lambda: builder.fetch_window_after(cursor) if cursor is not False
+                            else builder.fetch_window_at(page_index), show, jump=True,
+                            quiet=self._model.loaded_count > 0)
             self._run_async(self._builder.count, self._apply_count)
             return
         current_page = self._builder.current_page
@@ -1747,8 +1747,9 @@ class SmartTableView(QWidget):
         self._jumps_in_flight = 0
         self._loading_overlay.hide()
 
-    def _run_async(self, fn, done, *, jump: bool = False) -> None:
-        """`fn()` on the thread pool, `done(result)` back here unless the query changed."""
+    def _run_async(self, fn, done, *, jump: bool = False, quiet: bool = False) -> None:
+        """`fn()` on the thread pool, `done(result)` back here unless the query changed. A `quiet`
+        jump holds the scrollbar like any jump but shows no overlay."""
         generation = self._generation
 
         def finish(result) -> None:
@@ -1757,7 +1758,8 @@ class SmartTableView(QWidget):
             if jump:
                 self._jumps_in_flight -= 1
                 self._loading_more = self._jumps_in_flight > 0
-                self._loading_overlay.setVisible(self._loading_more)
+                if not quiet or not self._loading_more:
+                    self._loading_overlay.setVisible(self._loading_more)
             if isinstance(result, Exception):
                 raise result
             done(result)
@@ -1765,8 +1767,9 @@ class SmartTableView(QWidget):
         if jump:
             self._jumps_in_flight += 1
             self._loading_more = True
-            self._loading_overlay.setGeometry(self._table.viewport().rect())
-            self._loading_overlay.show()
+            if not quiet:
+                self._loading_overlay.setGeometry(self._table.viewport().rect())
+                self._loading_overlay.show()
         QThreadPool.globalInstance().start(_Query(fn, finish, self._delivery))
 
     def _jump(self, fn, done) -> None:
