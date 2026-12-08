@@ -557,10 +557,13 @@ class SmartTableView(QWidget):
                 self._table.verticalScrollBar().setValue(vertical_scroll)
                 self._table.horizontalScrollBar().setValue(horizontal_scroll)
 
-            if cursor is not False:  # the page's own cursor: a keyset seek, cheap enough here
-                show(self._builder.fetch_window_after(cursor))
-            else:
-                self._jump(lambda: self._builder.fetch_window_at(page_index), show)
+            # Off the GUI thread even with the page's own cursor: a fresh read may have to open the
+            # source's index first. The rows on screen stay; the overlay is a strip over them.
+            builder = self._builder
+            self._jump(lambda: builder.fetch_window_after(cursor) if cursor is not False
+                       else builder.fetch_window_at(page_index), show)
+            strip = self._loading_overlay
+            strip.setGeometry(0, 0, self._table.viewport().width(), strip.sizeHint().height() + 8)
             self._run_async(self._builder.count, self._apply_count)
             return
         current_page = self._builder.current_page

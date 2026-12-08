@@ -106,6 +106,21 @@ def test_infinite_scroll_replaces_old_pages_and_counts_once(db, monkeypatch):
     assert view._infinite_loaded_end == 11 * PAGE  # the frontier, which is what the label shows
 
 
+def test_refresh_preserving_view_reads_off_the_gui_thread(db, monkeypatch):
+    """Even with the page's cursor at hand: a fresh read may first open the source's index."""
+    import threading
+    app = QApplication.instance() or QApplication(["ms-table-window-test"])
+    view = SmartTableView(db, _config())
+    _settle(app)
+    fetch, threads = view._builder.fetch_window_after, []
+    monkeypatch.setattr(view._builder, "fetch_window_after",
+                        lambda cursor: threads.append(threading.current_thread()) or fetch(cursor))
+    view.refresh_preserving_view()
+    _settle(app)
+    assert threads and threading.main_thread() not in threads
+    assert view._model.loaded_count == PAGE and not view._loading_overlay.isVisible()
+
+
 @pytest.mark.parametrize("height", [820, 1820])
 def test_infinite_scroll_keeps_all_visible_pages(db, height):
     app = QApplication.instance() or QApplication([])
