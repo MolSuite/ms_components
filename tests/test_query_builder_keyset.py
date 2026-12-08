@@ -260,7 +260,7 @@ def test_rows_added_after_a_short_last_page_get_fetched_not_left_blank():
     view = SmartTableView(_Db(engine), _config())
     view.resize(600, 900)
     view.show()
-    app.processEvents()
+    _settle(app)
     assert view._model.loaded_count == 3
 
     for end in (11, 31):  # the job keeps going: every tick, more rows

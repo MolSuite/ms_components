@@ -71,6 +71,15 @@ from .table_interaction import TableInteraction
 _TOOLBAR_ICONS = Path(__file__).parent / "icons"
 
 
+def _object_id(obj) -> int | None:
+    """The positive integer id of a row object, or None."""
+    try:
+        value = int(getattr(obj, "id", None))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 class _Delivery(QObject):
     """Carries a worker's result back to the GUI thread (queued signal)."""
     done = Signal(object, object)
@@ -252,6 +261,9 @@ class SmartTableView(QWidget):
         self._syncing_virtual_bar = False
         self._syncing_virtual_selection = False
         self._virtual_selected_rows: set[int] = set()
+        # The marked rows, id -> object: the selection of the loaded rows plus what Ctrl/Shift
+        # kept from rows that scrolled out of the window (they are evicted, the marks are not).
+        self._marked: dict[int, Any] = {}
         self._virtual_current_row: int | None = None
         self._virtual_anchor_row: int | None = None  # global start of Shift ranges
         self._virtual_current_col: int = 0
@@ -428,9 +440,12 @@ class SmartTableView(QWidget):
         hi = min(max(a, b), self._model.window_end - 1)
         return set(range(lo, hi + 1))
 
-    def _set_virtual_selection(self, rows: set[int], current: int | None, *, notify: bool = True) -> None:
+    def _set_virtual_selection(
+        self, rows: set[int], current: int | None, *, notify: bool = True, keep_marked: bool = False,
+    ) -> None:
         self._virtual_selected_rows = rows
         self._virtual_current_row = current
+        self._sync_marked(keep_marked)
         self._apply_virtual_selection()
         objs = self.get_selected_objects()
         self._selected_count = len(objs)
@@ -461,7 +476,7 @@ class SmartTableView(QWidget):
         else:
             rows = {target}
             self._virtual_anchor_row = target
-        self._set_virtual_selection(rows, target, notify=notify)
+        self._set_virtual_selection(rows, target, notify=notify, keep_marked=extend)
 
     def _select_virtual_all(self) -> None:
         self._set_virtual_selection(set(self._model.loaded_rows), self._virtual_current_row)
@@ -1091,6 +1106,11 @@ class SmartTableView(QWidget):
         self._empty_widget.setVisible(not has_data)
         self._sync_virtual_viewport()
         if self._view_model is not None:
+            if self._marked:
+                self._virtual_selected_rows |= {
+                    row for row in self._model.loaded_rows
+                    if _object_id(self._model.get_raw_object(row)) in self._marked
+                }
             self._apply_virtual_selection()
         self._update_result_count_label(total)
         self.data_refreshed.emit(total)
@@ -1134,7 +1154,9 @@ class SmartTableView(QWidget):
             ):
                 # Qt anchors Shift ranges on a local row that may have scrolled to another
                 # molecule since; rebuild the range from the global anchor instead.
-                self._set_virtual_selection(self._virtual_range(self._virtual_anchor_row, cur_global), cur_global)
+                self._set_virtual_selection(
+                    self._virtual_range(self._virtual_anchor_row, cur_global), cur_global, keep_marked=True,
+                )
                 return
             if mods & Qt.KeyboardModifier.ControlModifier and selected is not None and deselected is not None:
                 for idx in deselected.indexes():
@@ -1150,6 +1172,7 @@ class SmartTableView(QWidget):
                 }
             self._virtual_current_row = cur_global
             self._virtual_anchor_row = cur_global
+            self._sync_marked(bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)))
         objs = self.get_selected_objects()
         self._selected_count = len(objs)
         self._update_result_count_label(self._model.total_items)
@@ -1571,33 +1594,39 @@ class SmartTableView(QWidget):
         """Reload data from the DB with the current filter/sort/page state."""
         if self._is_infinite_mode():
             self._virtual_selected_rows.clear()
+            self._marked = {}
             self._virtual_current_row = self._virtual_anchor_row = None
             self._builder.set_page(1)
             self._new_generation()
-            # The first page stays on this thread (hosts select it right after refresh());
-            # it is a keyset seek. The COUNT is what costs at millions of rows.
-            rows, has_more = self._builder.fetch_window_after(None)
-            self._infinite_pages = {0: rows}
-            self._infinite_page_cursors = {0: None}
-            if rows:
-                self._infinite_page_cursors[1] = self._builder.cursor_of(rows[-1])
-            self._infinite_frontier_page = 0
-            self._infinite_loaded_end = len(rows)
-            self._infinite_has_more = has_more
-            self._infinite_total_hint = len(rows) + int(has_more)
-            self._infinite_total_exact = not has_more
-            self._model.load_data(
-                rows,
-                self._infinite_total_hint,
-                1,
-                window_start=0,
-                total_is_exact=self._infinite_total_exact,
-            )
-            # New rows from the top: a scrollbar left deep down would jump to a page of a
-            # query that no longer exists.
-            self._table.verticalScrollBar().setValue(0)
-            if has_more:
-                self._run_async(self._builder.count, self._apply_count)
+            builder = self._builder
+
+            def show(result) -> None:
+                rows, has_more = result
+                self._infinite_pages = {0: rows}
+                self._infinite_page_cursors = {0: None}
+                if rows:
+                    self._infinite_page_cursors[1] = builder.cursor_of(rows[-1])
+                self._infinite_frontier_page = 0
+                self._infinite_loaded_end = len(rows)
+                self._infinite_has_more = has_more
+                self._infinite_total_hint = len(rows) + int(has_more)
+                self._infinite_total_exact = not has_more
+                self._model.load_data(
+                    rows,
+                    self._infinite_total_hint,
+                    1,
+                    window_start=0,
+                    total_is_exact=self._infinite_total_exact,
+                )
+                # New rows from the top: a scrollbar left deep down would jump to a page of a
+                # query that no longer exists.
+                self._table.verticalScrollBar().setValue(0)
+                if has_more:
+                    self._run_async(builder.count, self._apply_count)
+
+            # Off the GUI thread: the first read of a new query may open its index (a filter over
+            # millions). Hosts that act on the rows listen to `data_refreshed`.
+            self._jump(lambda: builder.fetch_window_after(None), show)
             return
         if reset_page:
             self._builder.set_page(1)
@@ -1611,16 +1640,28 @@ class SmartTableView(QWidget):
         return rows, total, current_page
 
     def _selected_object_ids(self) -> set[int]:
-        ids: set[int] = set()
-        for obj in self.get_selected_objects():
-            value = getattr(obj, "id", None)
-            try:
-                numeric = int(value)
-            except (TypeError, ValueError):
+        return {key for obj in self.get_selected_objects() if (key := _object_id(obj)) is not None}
+
+    # ponytail: marks hold their objects; 10k of them is a hand-made selection. Keep ids only (and
+    # let hosts load the objects) if marking ever goes past that.
+    MARKED_LIMIT = 10_000
+
+    def _sync_marked(self, keep_others: bool) -> None:
+        """Make the marks follow the selection of the loaded rows; with `keep_others` (Ctrl, Shift)
+        the rows marked out of the window stay marked, otherwise the marks are only these."""
+        if not keep_others:
+            self._marked = {}
+        for row in self._model.loaded_rows:
+            raw = self._model.get_raw_object(row)
+            key = _object_id(raw)
+            if key is None:
                 continue
-            if numeric > 0:
-                ids.add(numeric)
-        return ids
+            if row in self._virtual_selected_rows:
+                self._marked[key] = raw
+            else:
+                self._marked.pop(key, None)
+        while len(self._marked) > self.MARKED_LIMIT:  # the oldest marks go first
+            self._marked.pop(next(iter(self._marked)))
 
     def _restore_selected_object_ids(self, selected_ids: set[int]) -> None:
         if not selected_ids:
@@ -1787,9 +1828,13 @@ class SmartTableView(QWidget):
         self._table.viewport().update()
 
     def get_selected_objects(self) -> list[Any]:
-        """Return the selected SQLModel objects in table order (loaded rows only)."""
+        """Return the selected SQLModel objects: the loaded ones in table order, then (infinite
+        mode) those marked with Ctrl/Shift in rows that have scrolled out of the window."""
         if self._view_model is not None:
-            raws = (self._model.get_raw_object(row) for row in sorted(self._virtual_selected_rows))
+            loaded = [raw for raw in (self._model.get_raw_object(row) for row in sorted(self._virtual_selected_rows))
+                      if raw is not None]
+            shown = {_object_id(raw) for raw in loaded}
+            return loaded + [raw for key, raw in self._marked.items() if key not in shown]
         else:
             indexes = sorted(self._table.selectionModel().selectedRows(), key=lambda idx: idx.row())
             raws = (idx.data(RAW_OBJECT_ROLE) for idx in indexes)
