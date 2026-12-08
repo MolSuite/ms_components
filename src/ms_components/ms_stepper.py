@@ -480,7 +480,7 @@ class QStepper(QWidget):
         self._root.setSpacing(0)
 
         self._build_navigation()
-        self._apply_chrome()
+        self._chrome: List[QWidget] = [self._nav]
         self._rebuild()
         # Set last: before this point changeEvent must not touch anything.
         self._auto_theme = theme is None
@@ -601,7 +601,13 @@ class QStepper(QWidget):
             background:{t.separator.name()}; max-height:1px; border:none;
         }}
         """
-        self.setStyleSheet(base + "\n" + self._user_qss)
+        # The rules go on the chrome itself, not on the stepper: a sheet on the stepper re-polishes
+        # every widget a step holds when it is mounted (~120 ms for a docking studio's four steps).
+        # A sheet given with set_qss also styles the stepper, so that cost is only paid with one.
+        sheet = base + "\n" + self._user_qss
+        for widget in self._chrome:
+            widget.setStyleSheet(sheet)
+        self.setStyleSheet(self._user_qss)
 
     # =====================================================================
     #  Navigation bar
@@ -732,6 +738,7 @@ class QStepper(QWidget):
         for step in self._steps:
             step.setParent(None)
         self._clear_root()
+        self._chrome = [self._nav]
         self._header_items: List[_HeaderItem] = []
         self._rails: List[_VRail] = []
 
@@ -741,6 +748,7 @@ class QStepper(QWidget):
             self._build_vertical()
 
         self._root.addWidget(self._nav)
+        self._apply_chrome()
         self._refresh_headers()
         self._refresh_nav()
         if 0 <= self._current < len(self._steps):
@@ -808,6 +816,7 @@ class QStepper(QWidget):
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setFixedHeight(1)
         self._root.addWidget(sep)
+        self._chrome += [header, sep]  # the connectors live in the header
 
         self._stack = QStackedWidget()
         for step in self._steps:
