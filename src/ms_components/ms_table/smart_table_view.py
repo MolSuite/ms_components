@@ -48,7 +48,7 @@ from typing import Any, Optional
 
 from PySide6.QtCore import (
     QEvent, QItemSelectionModel, QObject, QRunnable, QSize,
-    QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal,
+    QSignalBlocker, QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal,
 )
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
@@ -264,6 +264,7 @@ class SmartTableView(QWidget):
         # The marked rows, id -> object: the selection of the loaded rows plus what Ctrl/Shift
         # kept from rows that scrolled out of the window (they are evicted, the marks are not).
         self._marked: dict[int, Any] = {}
+        self._watching_marks = False
         self._virtual_current_row: int | None = None
         self._virtual_anchor_row: int | None = None  # global start of Shift ranges
         self._virtual_current_col: int = 0
@@ -1112,6 +1113,9 @@ class SmartTableView(QWidget):
                     if _object_id(self._model.get_raw_object(row)) in self._marked
                 }
             self._apply_virtual_selection()
+        elif self._marked:
+            self._restore_selected_object_ids(set(self._marked))
+        self._selected_count = len(self.get_selected_objects())
         self._update_result_count_label(total)
         self.data_refreshed.emit(total)
         # Place persistent widgets in the new cells
@@ -1125,6 +1129,14 @@ class SmartTableView(QWidget):
 
     def _on_row_clicked(self, index):
         raw = index.data(RAW_OBJECT_ROLE)
+        if self._marked and not self._extends_selection(QApplication.keyboardModifiers()):
+            # Qt may leave its selection unchanged when the clicked row was the only visible mark.
+            if self._view_model is not None:
+                row = self._to_global_row(index.row())
+                self._set_virtual_selection({row}, row)
+            else:
+                self._clear_marks()
+                self._notify_selection()
         if raw is not None:
             self.row_clicked.emit(raw)
 
@@ -1172,11 +1184,28 @@ class SmartTableView(QWidget):
                 }
             self._virtual_current_row = cur_global
             self._virtual_anchor_row = cur_global
-            self._sync_marked(bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)))
+        self._sync_marked(self._extends_selection(QApplication.keyboardModifiers()))
+        self._notify_selection()
+
+    @staticmethod
+    def _extends_selection(modifiers) -> bool:
+        return bool(modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
+
+    def _notify_selection(self) -> None:
         objs = self.get_selected_objects()
         self._selected_count = len(objs)
         self._update_result_count_label(self._model.total_items)
         self.selection_changed.emit(objs)
+
+    def _clear_marked_selection(self) -> None:
+        if self._view_model is not None:
+            self._virtual_anchor_row = None
+            self._set_virtual_selection(set(), None)
+        else:
+            self._clear_marks()
+            with QSignalBlocker(self._table.selectionModel()):
+                self._table.clearSelection()
+            self._notify_selection()
 
 
     def _visible_infinite_rows(self, first: int) -> tuple[int, int]:
@@ -1404,7 +1433,19 @@ class SmartTableView(QWidget):
     def eventFilter(self, watched, event):
         if watched is self._overflow_btn and event.type() == QEvent.Type.Enter:
             QTimer.singleShot(0, self._show_overflow_menu)
-        return super().eventFilter(watched, event)
+        elif (self._marked and isinstance(watched, QWidget)
+              and event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.LeftButton):
+            outside = watched.window() is self.window() and watched is not self and not self.isAncestorOf(watched)
+            blank = (watched is self._table.viewport()
+                     and not self._table.indexAt(event.position().toPoint()).isValid())
+            if outside or blank:
+                self._clear_marked_selection()
+        return False
+
+    def hideEvent(self, event):
+        if self._marked:
+            self._clear_marked_selection()
+        super().hideEvent(event)
 
     def _show_overflow_menu(self) -> None:
         button = self._overflow_btn
@@ -1594,7 +1635,7 @@ class SmartTableView(QWidget):
         """Reload data from the DB with the current filter/sort/page state."""
         if self._is_infinite_mode():
             self._virtual_selected_rows.clear()
-            self._marked = {}
+            self._clear_marks()
             self._virtual_current_row = self._virtual_anchor_row = None
             self._builder.set_page(1)
             self._new_generation()
@@ -1629,10 +1670,15 @@ class SmartTableView(QWidget):
             self._jump(lambda: builder.fetch_window_after(None), show)
             return
         if reset_page:
+            self._clear_marks()
             self._builder.set_page(1)
 
         rows, total = self._builder.fetch()
-        self._model.load_data(rows, total, self._builder.current_page)
+        if self._marked:
+            with QSignalBlocker(self._table.selectionModel()):
+                self._model.load_data(rows, total, self._builder.current_page)
+        else:
+            self._model.load_data(rows, total, self._builder.current_page)
 
     def _fetch_loaded_window(self) -> tuple[list[dict], int, int]:
         current_page = self._builder.current_page
@@ -1646,20 +1692,34 @@ class SmartTableView(QWidget):
     # let hosts load the objects) if marking ever goes past that.
     MARKED_LIMIT = 10_000
 
+    def _clear_marks(self) -> None:
+        self._marked.clear()
+        if self._watching_marks:
+            QApplication.instance().removeEventFilter(self)
+            self._watching_marks = False
+
     def _sync_marked(self, keep_others: bool) -> None:
         """Make the marks follow the selection of the loaded rows; with `keep_others` (Ctrl, Shift)
         the rows marked out of the window stay marked, otherwise the marks are only these."""
-        if not keep_others:
-            self._marked = {}
+        if not keep_others or self._table.selectionMode() != QAbstractItemView.ExtendedSelection:
+            self._clear_marks()
+            return
+        selected = (self._virtual_selected_rows if self._view_model is not None else
+                    {idx.row() for idx in self._table.selectionModel().selectedRows()})
         for row in self._model.loaded_rows:
             raw = self._model.get_raw_object(row)
             key = _object_id(raw)
             if key is None:
                 continue
-            if row in self._virtual_selected_rows:
+            if row in selected:
                 self._marked[key] = raw
             else:
                 self._marked.pop(key, None)
+        if len(self._marked) < 2:
+            self._clear_marks()
+        elif not self._watching_marks:
+            QApplication.instance().installEventFilter(self)
+            self._watching_marks = True
         while len(self._marked) > self.MARKED_LIMIT:  # the oldest marks go first
             self._marked.pop(next(iter(self._marked)))
 
@@ -1831,17 +1891,15 @@ class SmartTableView(QWidget):
         self._table.viewport().update()
 
     def get_selected_objects(self) -> list[Any]:
-        """Return the selected SQLModel objects: the loaded ones in table order, then (infinite
-        mode) those marked with Ctrl/Shift in rows that have scrolled out of the window."""
+        """The selected rows in table order, followed by marks outside the loaded page."""
         if self._view_model is not None:
             loaded = [raw for raw in (self._model.get_raw_object(row) for row in sorted(self._virtual_selected_rows))
                       if raw is not None]
-            shown = {_object_id(raw) for raw in loaded}
-            return loaded + [raw for key, raw in self._marked.items() if key not in shown]
         else:
             indexes = sorted(self._table.selectionModel().selectedRows(), key=lambda idx: idx.row())
-            raws = (idx.data(RAW_OBJECT_ROLE) for idx in indexes)
-        return [raw for raw in raws if raw is not None]
+            loaded = [raw for idx in indexes if (raw := idx.data(RAW_OBJECT_ROLE)) is not None]
+        shown = {_object_id(raw) for raw in loaded}
+        return loaded + [raw for key, raw in self._marked.items() if key not in shown]
 
     def current_object(self) -> Optional[Any]:
         """The object of the current row (last clicked or moved to), even scrolled out of view."""
