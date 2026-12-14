@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -244,9 +244,17 @@ def test_the_throughput_card_leads_with_chunks_and_says_the_items_under_them():
     assert detail._speed.unit.text() == "chunks/s" and "executing" in detail._speed.sub.text()
 
 
-def test_a_job_that_completed_with_nothing_to_run_says_so_and_not_completed():
-    from datetime import timedelta
+@pytest.mark.parametrize(("seconds", "expected"), [(5, "0:05"), (65, "1:05"), (3600, "1:00:00"), (90061, "25:01:01")])
+def test_job_detail_shows_elapsed_seconds_in_summary_and_header(seconds, expected):
+    QApplication.instance() or QApplication([])
+    start = datetime(2026, 1, 1)
+    detail = JobDetail()
+    detail.set_job(_job(status="completed", started_at=start, finished_at=start + timedelta(seconds=seconds)))
+    assert detail._fact["elapsed"].text() == expected
+    assert f"elapsed {expected}" in detail._meta.text()
 
+
+def test_a_job_that_completed_with_nothing_to_run_says_so_and_not_completed():
     from ms_components.ms_monitor.jobs import badge_of, counts_label
     QApplication.instance() or QApplication([])
     start = datetime.now()

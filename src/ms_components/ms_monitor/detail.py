@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ms_components.ms_monitor.formatting import format_duration, format_speed, plural
+from ms_components.ms_monitor.formatting import format_duration, format_elapsed, format_speed, plural
 from ms_components.ms_monitor.jobs import badge_of, status_color
 from ms_components.ms_monitor.models import ChunkGroups, FailureState, JobMonitorState, TaskMonitorState
 from ms_components.ms_monitor.palette import P
@@ -776,7 +776,7 @@ class JobDetail(QWidget):
         said = []
         if job.started_at is not None:
             end = job.finished_at or datetime.now()
-            said.append(f"started {job.started_at:%H:%M} · elapsed {format_duration((end - job.started_at).total_seconds())}")
+            said.append(f"started {job.started_at:%H:%M} · elapsed {format_elapsed((end - job.started_at).total_seconds())}")
         if not job.is_terminal and job.tasks_running:
             said.append(plural(job.tasks_running, "task") + " executing" + (f" · {plural(job.cpu_used, 'CPU')}" if job.cpu_used else ""))
         if job.note and not job.is_terminal:
@@ -984,7 +984,7 @@ class JobDetail(QWidget):
             job.executor or "—",
             f"{job.started_at:%Y-%m-%d %H:%M:%S}" if job.started_at else "—",
             f"{job.finished_at:%Y-%m-%d %H:%M:%S}" if job.finished_at else "—",
-            format_duration((end - job.started_at).total_seconds()) if job.started_at else "—",
+            format_elapsed((end - job.started_at).total_seconds()) if job.started_at else "—",
             f"{job.chunks_done:,} done · {job.chunks_failed:,} failed · {job.chunks_total:,} in all",
             f"{job.chunks_retried:,}",
             format_speed(job.throughput_eps) + (f" · {format_speed(job.items_eps)} {job.items_unit}" if job.items_unit else "")

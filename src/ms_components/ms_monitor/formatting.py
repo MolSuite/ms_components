@@ -27,6 +27,12 @@ def format_duration(seconds: float) -> str:
     return f"{seconds // 86400}d {seconds % 86400 // 3600}h"
 
 
+def format_elapsed(seconds: float) -> str:
+    hours, remainder = divmod(int(max(0.0, seconds)), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
 def format_relative_time(value: datetime | None, *, now: datetime | None = None) -> str:
     if value is None:
         return "-"
