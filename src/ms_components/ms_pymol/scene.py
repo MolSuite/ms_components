@@ -173,12 +173,22 @@ def set_scene_context(
     if is_additive(dock):
         cmd = dock.cmd
         previous = getattr(dock, "scene_context", None)
-        if previous is not None and not any(object_list(cmd, s) for s in previous.selections.values()):
+        existing = set(cmd.get_names("all"))
+        previous_roles = {}
+        if previous is not None:
+            for role, selection in previous.selections.items():
+                names = selection.split(" or ")
+                if len(names) > 1 and all(name.isidentifier() for name in names):
+                    # A saved union can mention an object the user removed from the scene.
+                    names = [name for name in names if name in existing]
+                    previous_roles[role] = object_list(cmd, " or ".join(names)) if names else []
+                else:
+                    previous_roles[role] = object_list(cmd, selection)
+        if not any(previous_roles.values()):
             previous = None
         roles = dict(selections or {})
         if previous is not None:
-            for role, selection in previous.selections.items():
-                names = object_list(cmd, selection)
+            for role, names in previous_roles.items():
                 names.extend(object_list(cmd, roles.get(role, "none")))
                 if names:
                     roles[role] = " or ".join(dict.fromkeys(names))
