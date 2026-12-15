@@ -1129,7 +1129,7 @@ class SmartTableView(QWidget):
 
     def _on_row_clicked(self, index):
         raw = index.data(RAW_OBJECT_ROLE)
-        if self._marked and not self._extends_selection(QApplication.keyboardModifiers()):
+        if len(self._marked) > 1 and not self._extends_selection(QApplication.keyboardModifiers()):
             # Qt may leave its selection unchanged when the clicked row was the only visible mark.
             if self._view_model is not None:
                 row = self._to_global_row(index.row())
@@ -1701,10 +1701,15 @@ class SmartTableView(QWidget):
     def _sync_marked(self, keep_others: bool) -> None:
         """Make the marks follow the selection of the loaded rows; with `keep_others` (Ctrl, Shift)
         the rows marked out of the window stay marked, otherwise the marks are only these."""
-        if not keep_others or self._table.selectionMode() != QAbstractItemView.ExtendedSelection:
+        virtual = self._view_model is not None
+        if self._table.selectionMode() != QAbstractItemView.ExtendedSelection:
             self._clear_marks()
             return
-        selected = (self._virtual_selected_rows if self._view_model is not None else
+        if not keep_others:
+            self._clear_marks()
+            if not virtual:
+                return
+        selected = (self._virtual_selected_rows if virtual else
                     {idx.row() for idx in self._table.selectionModel().selectedRows()})
         for row in self._model.loaded_rows:
             raw = self._model.get_raw_object(row)
@@ -1715,9 +1720,9 @@ class SmartTableView(QWidget):
                 self._marked[key] = raw
             else:
                 self._marked.pop(key, None)
-        if len(self._marked) < 2:
+        if not self._marked or (not virtual and len(self._marked) == 1):
             self._clear_marks()
-        elif not self._watching_marks:
+        elif len(self._marked) > 1 and not self._watching_marks:
             QApplication.instance().installEventFilter(self)
             self._watching_marks = True
         while len(self._marked) > self.MARKED_LIMIT:  # the oldest marks go first
