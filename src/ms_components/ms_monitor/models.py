@@ -16,7 +16,7 @@ _MAX_CHUNK_CELLS = 1000
 class ChunkGroups:
     total: int
     per_cell: int
-    counts: tuple[tuple[int, int, int, int], ...]  # pending, running, done, failed
+    counts: tuple[tuple[int, int, int, int, int], ...]  # pending, running, done, failed, computed: by chunk byte
     first_running: int | None = None
 
 
@@ -39,10 +39,11 @@ def group_chunks(states: bytes | None, total: int) -> ChunkGroups | None:
         running = states.count(1, start, end)
         done = states.count(2, start, end)
         failed = states.count(3, start, end)
+        computed = states.count(4, start, end)  # its result on the way to the app (being written)
         if running and first_running is None:
             first_running = states.find(b"\x01", start, end)
         # The engine only includes chunks it has received. The rest are still pending.
-        groups.append((end - start - running - done - failed, running, done, failed))
+        groups.append((end - start - running - done - failed - computed, running, done, failed, computed))
     return ChunkGroups(total, per_cell, tuple(groups), first_running)
 
 
@@ -87,6 +88,7 @@ class JobMonitorState:
     chunks_failed: int = 0
     chunks_running: int = 0  # taken and not settled: running, carried in a task, or being written
     tasks_running: int = 0  # what runs now, one worker each; <= chunks_running
+    chunks_computed: int = 0  # computed, its result still being delivered: from the chunk bytes, else in chunks_running
     cpu_used: int = 0  # the CPU tokens those tasks hold
     asked: dict = field(default_factory=dict)  # what it asked of a queue: nodes, cpus, memory_gb, gpus (each node)
     unreachable: str = ""  # what its other machine has not answered since, while it does not
@@ -112,7 +114,7 @@ class JobMonitorState:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     tasks: list[TaskMonitorState] = field(default_factory=list)  # read only for the selected job
-    chunk_states: bytes | None = None  # a byte per chunk (0 pending, 1 running, 2 done, 3 failed): selected job only
+    chunk_states: bytes | None = None  # a byte per chunk (0 pending, 1 running, 2 done, 3 failed, 4 computed): selected job only
     chunk_groups: ChunkGroups | None = field(init=False, default=None)  # ready to render
 
     def __post_init__(self) -> None:
@@ -126,7 +128,8 @@ class JobMonitorState:
         one instant: the snapshot's counters are read a moment earlier, in another call."""
         self.chunk_states = states
         if states is not None and self.chunks_total and len(states) <= self.chunks_total:
-            self.chunks_running, self.chunks_done, self.chunks_failed = (states.count(v) for v in (1, 2, 3))
+            self.chunks_running, self.chunks_done, self.chunks_failed, self.chunks_computed = (
+                states.count(v) for v in (1, 2, 3, 4))
         self.chunk_groups = group_chunks(states, self.chunks_total)
 
     @property

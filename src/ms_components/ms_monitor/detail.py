@@ -38,12 +38,12 @@ from ms_components.theme import font
 
 SLOW = 2.5  # a task that has run this many times what its chunks take on average reads as slow
 
-# ms_flow's chunk byte: 0 pending, 1 assigned (in a task, or its result on the way), 2 done, 3 failed.
-# "assigned", not "running": what runs is a task (`tasks_running`, "executing"), and one carries
-# several chunks, whose results also stay assigned until delivered.
-_STATES = ("pending", "assigned", "done", "failed")
-_LEGEND = (2, 1, 0, 3)
-_CHUNK_COUNTS = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
+# ms_flow's chunk byte: 0 pending, 1 assigned (in a task), 2 done, 3 failed, 4 computed (its result on
+# the way to the app, which writes it; done once delivered). "assigned", not "running": what runs is
+# a task (`tasks_running`, "executing"), and one carries several chunks.
+_STATES = ("pending", "assigned", "done", "failed", "computed")
+_LEGEND = (2, 4, 1, 0, 3)
+_CHUNK_COUNTS = tuple(tuple(int(at == state) for at in range(5)) for state in range(5))
 
 
 def reason(text: str) -> str:
@@ -60,9 +60,12 @@ def _pal() -> QPalette:
 
 
 def _colors() -> list[QColor]:
-    """By chunk byte: pending, running, done, failed."""
+    """By chunk byte: pending, running, done, failed, computed (done halfway to pending)."""
     pal = _pal()
-    return [pal.color(QPalette.ColorRole.Mid), pal.color(QPalette.ColorRole.Highlight), QColor(P["ok"]), QColor(P["error"])]
+    pending, done = pal.color(QPalette.ColorRole.Mid), QColor(P["ok"])
+    computed = QColor((pending.red() + done.red()) // 2, (pending.green() + done.green()) // 2,
+                      (pending.blue() + done.blue()) // 2)
+    return [pending, pal.color(QPalette.ColorRole.Highlight), done, QColor(P["error"]), computed]
 
 
 def _swatch(color: QColor | str, text: str) -> str:
@@ -157,25 +160,29 @@ class ChunkGrid(QWidget):
         p = QPainter(self)
         p.translate(0, -self._offset)
         p.setRenderHint(QPainter.Antialiasing)
-        pending_color, running_color, done_color, failed_color = _colors()
+        pending_color, running_color, done_color, failed_color, computed_color = _colors()
         running_pen = QPen(running_color, 2)
         p.setPen(Qt.NoPen)
         p.setBrush(failed_color)
-        for (rect, body, border), (pending, running, done, failed) in zip(self._geometry, self.groups.counts):
-            total = pending + running + done + failed
+        for (rect, body, border), (pending, running, done, failed, computed) in zip(self._geometry, self.groups.counts):
+            total = pending + running + done + failed + computed
             single_failure = total == 1 and failed == 1
             color = pending_color
             if done == total:
                 color = done_color
+            elif done + computed == total:
+                color = computed_color
             elif single_failure:
                 color = failed_color
             p.fillPath(body, color)
-            if 0 < done < total:
-                fill = rect.height() * done / total
-                p.save()
-                p.setClipRect(QRectF(rect.left(), rect.bottom() - fill, rect.width(), fill))
-                p.fillPath(body, done_color)
-                p.restore()
+            # From the bottom: done, then computed over it.
+            for share, hue in ((done + computed, computed_color), (done, done_color)):
+                if 0 < share < total:
+                    fill = rect.height() * share / total
+                    p.save()
+                    p.setClipRect(QRectF(rect.left(), rect.bottom() - fill, rect.width(), fill))
+                    p.fillPath(body, hue)
+                    p.restore()
             if running:
                 p.strokePath(border, running_pen)
             if failed and not single_failure:
@@ -321,12 +328,12 @@ class _ChunkScroll(QAbstractScrollArea):
 
 
 class _StackBar(QWidget):
-    """Done, running, failed and pending as one bar."""
+    """Done, computed, running, failed and pending as one bar."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(6)
-        self.parts = (0, 0, 0, 0)
+        self.parts = (0, 0, 0, 0, 0)
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -340,7 +347,7 @@ class _StackBar(QWidget):
         total, x = sum(self.parts), 0.0
         if not total:
             return
-        for part, hue in zip(self.parts, (colors[2], colors[1], colors[3])):
+        for part, hue in zip(self.parts, (colors[2], colors[4], colors[1], colors[3])):
             w = r.width() * part / total
             p.fillRect(QRectF(x, 0, w, r.height()), hue)
             x += w
@@ -678,7 +685,7 @@ class JobDetail(QWidget):
                 kpi.set("—")
             self._pct.setText("")
             self._legend.setText("")
-            self._bar.parts, self._trend.values = (0, 0, 0, 0), []
+            self._bar.parts, self._trend.values = (0, 0, 0, 0, 0), []
             self._show_grid(None)
             self._tasks.clear()
             self._task_rows = []
@@ -705,7 +712,7 @@ class JobDetail(QWidget):
         self._meta.setText(self._meta_text(job))
 
         total = job.chunks_total
-        pending = max(0, total - job.chunks_settled - job.chunks_running)
+        pending = max(0, total - job.chunks_settled - job.chunks_computed - job.chunks_running)
         left = job.seconds_left
         if job.is_terminal:
             self._left.set("—", "ended " + job.finished_at.strftime("%H:%M") if job.finished_at else "ended", hue)
@@ -723,10 +730,10 @@ class JobDetail(QWidget):
         self._pct.setText(f"{pct:.1f}%" if pct < 10 else f"{pct:.0f}%")
         self._pct.setStyleSheet(f"color:{done_hue}; font-weight:650; font-size:12px;")
         colors = _colors()
-        said = [(job.chunks_done, 2, "done"), (job.chunks_running, 1, "assigned"), (job.chunks_failed, 3, "failed"),
-                (pending, 0, "pending")]
+        said = [(job.chunks_done, 2, "done"), (job.chunks_computed, 4, "computed"), (job.chunks_running, 1, "assigned"),
+                (job.chunks_failed, 3, "failed"), (pending, 0, "pending")]
         self._legend.setText("&nbsp;&nbsp;&nbsp;".join(_swatch(colors[at], f"{many:,} {what}") for many, at, what in said if many))
-        self._bar.parts = (job.chunks_done, job.chunks_running, job.chunks_failed, pending)
+        self._bar.parts = (job.chunks_done, job.chunks_computed, job.chunks_running, job.chunks_failed, pending)
         self._bar.update()
         speed = format_speed(job.throughput_eps)
         number, _, unit = speed.partition("/")
@@ -985,7 +992,8 @@ class JobDetail(QWidget):
             f"{job.started_at:%Y-%m-%d %H:%M:%S}" if job.started_at else "—",
             f"{job.finished_at:%Y-%m-%d %H:%M:%S}" if job.finished_at else "—",
             format_elapsed((end - job.started_at).total_seconds()) if job.started_at else "—",
-            f"{job.chunks_done:,} done · {job.chunks_failed:,} failed · {job.chunks_total:,} in all",
+            f"{job.chunks_done:,} done · " + (f"{job.chunks_computed:,} computed · " if job.chunks_computed else "")
+            + f"{job.chunks_failed:,} failed · {job.chunks_total:,} in all",
             f"{job.chunks_retried:,}",
             format_speed(job.throughput_eps) + (f" · {format_speed(job.items_eps)} {job.items_unit}" if job.items_unit else "")
             + ("" if job.is_terminal else " · last 5 min"),

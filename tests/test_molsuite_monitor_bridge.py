@@ -84,7 +84,7 @@ def test_a_job_is_followed_to_its_end_and_read_back_from_the_journal(ms, tmp_pat
     assert all((task.chunks, task.attempt, task.progress, task.host) == (1, 1, None, None)  # threads do not say
                for task in selected.tasks)
     assert len(selected.chunk_states) == 4 and set(selected.chunk_states) <= {0, 1}  # pending or running
-    assert selected.chunk_groups.counts == tuple((1 - state, state, 0, 0) for state in selected.chunk_states)
+    assert selected.chunk_groups.counts == tuple((1 - state, state, 0, 0, 0) for state in selected.chunk_states)
 
     GATE.set()
     ms.engine.wait(job_id, 30)

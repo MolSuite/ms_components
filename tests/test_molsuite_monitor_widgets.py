@@ -41,7 +41,7 @@ def test_six_chunks_stay_in_source_order_across_retries():
     for states, second in samples:
         grid.set_groups(group_chunks(bytes(states), 6))
         assert tuple(grid._geometry) == geometry
-        assert grid.groups.counts == tuple(tuple(int(at == state) for at in range(4)) for state in states)
+        assert grid.groups.counts == tuple(tuple(int(at == state) for at in range(5)) for state in states)
         assert second in grid._cell_tooltip(1)
     assert all(rect.top() == 0 for rect, _, _ in geometry)
     assert grid._cell_tooltip(2).startswith("Chunk 3\n0 done") and "1 failed" in grid._cell_tooltip(2)
@@ -61,8 +61,8 @@ def test_six_chunks_stay_in_source_order_across_retries():
 def test_grouping_covers_known_total_even_when_the_source_has_more_to_feed(total, per_cell, cells):
     groups = group_chunks(bytes([2, 0, 3, 1, 2, 1]), total)
     assert (groups.per_cell, len(groups.counts)) == (per_cell, cells)
-    assert tuple(map(sum, zip(*groups.counts))) == (total - 5, 2, 2, 1)
-    assert groups.counts[-1] == (total - (cells - 1) * per_cell, 0, 0, 0)
+    assert tuple(map(sum, zip(*groups.counts))) == (total - 5, 2, 2, 1, 0)
+    assert groups.counts[-1] == (total - (cells - 1) * per_cell, 0, 0, 0, 0)
 
 
 def test_grouped_grid_renders_partial_completion_and_both_markers(monkeypatch):
@@ -73,7 +73,7 @@ def test_grouped_grid_renders_partial_completion_and_both_markers(monkeypatch):
     groups = group_chunks(states, 36_160)
     grid.set_groups(groups)
     image = grid.grab().toImage()
-    pending, running, done, failed = _colors()
+    pending, running, done, failed, _ = _colors()
 
     def pixel(at, x, y):
         rect = grid._geometry[at][0]
@@ -94,7 +94,7 @@ def test_grouped_grid_renders_partial_completion_and_both_markers(monkeypatch):
     tooltip = SimpleNamespace(showText=lambda pos, text, *args: shown.append(text), hideText=lambda: None)
     monkeypatch.setattr("ms_components.ms_monitor.detail.QToolTip", tooltip)
     app.sendEvent(grid, QHelpEvent(QEvent.Type.ToolTip, point, grid.mapToGlobal(point)))
-    assert shown == ["Chunks 36,001–36,160\n80 done · 1 assigned · 78 pending · 1 failed\n50.0% done"]
+    assert shown == ["Chunks 36,001–36,160\n80 done · 0 computed · 1 assigned · 78 pending · 1 failed\n50.0% done"]
     gap = QPoint(int(rect.right()) + 2, point.y())
     app.sendEvent(grid, QHelpEvent(QEvent.Type.ToolTip, gap, grid.mapToGlobal(gap)))
     assert len(shown) == 1
@@ -108,8 +108,8 @@ def test_chunk_grid_waits_for_a_consistent_total_and_rebuilds_on_a_total_change(
         assert detail._grid.groups is None
         assert detail._grid_meta.text() == message
     detail._show_grid(_job(chunks_total=4, chunk_states=b"\x02\x01"))
-    assert detail._grid.groups.counts[-1] == (1, 0, 0, 0)
-    assert detail._grid_legend.toolTip() == "1 done · 1 assigned · 2 pending · 0 failed"
+    assert detail._grid.groups.counts[-1] == (1, 0, 0, 0, 0)
+    assert detail._grid_legend.toolTip() == "1 done · 0 computed · 1 assigned · 2 pending · 0 failed"
 
     job = _job(chunks_total=36_160, chunk_states=b"\x02\x01")
 
@@ -142,7 +142,7 @@ def test_chunk_detail_follows_running_work_and_keeps_manual_selection_and_scroll
     assert detail._chunk_detail.isVisibleTo(detail) and grid.selected == 4
     assert detail._follow_chunks.isChecked() and bar.value() > 0
     assert visible.first + visible.selected == 990
-    assert visible.groups.counts[visible.selected] == (0, 1, 0, 0)
+    assert visible.groups.counts[visible.selected] == (0, 1, 0, 0, 0)
 
     detail.set_job(snapshot(2_590))
     assert grid.selected == 12 and visible.first + visible.selected == 2_590
@@ -163,7 +163,7 @@ def test_chunk_detail_follows_running_work_and_keeps_manual_selection_and_scroll
                         Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
     app.sendEvent(grid, mouse)
     assert grid.selected == 5 and detail._chunk_range.text() == "Chunks 1,001–1,200"
-    assert visible._cell_tooltip(0).startswith("Chunk 1,001\n0 done · 0 assigned · 1 pending")
+    assert visible._cell_tooltip(0).startswith("Chunk 1,001\n0 done · 0 computed · 0 assigned · 1 pending")
     bar.triggerAction(QAbstractSlider.SliderToMaximum)
     bottom = bar.value()
     detail.set_job(snapshot(8_000))
@@ -188,7 +188,7 @@ def test_chunk_detail_shows_whole_group_when_it_fits():
     scroll._refresh()
     assert scroll.verticalScrollBar().maximum() == 0
     assert len(scroll.grid.groups.counts) == 50
-    assert scroll.grid._cell_tooltip(2).startswith("Chunk 3\n0 done · 0 assigned · 0 pending · 1 failed")
+    assert scroll.grid._cell_tooltip(2).startswith("Chunk 3\n0 done · 0 computed · 0 assigned · 0 pending · 1 failed")
 
 
 def test_speed_is_that_of_the_last_minutes_and_goes_once_the_job_ends():
@@ -285,8 +285,8 @@ def test_the_detail_shows_the_numbers_the_tasks_and_the_failures_grouped():
 
     assert detail._left.value.text() == "10s"
     assert detail._progress.value.text() == "2 / 8" and detail._pct.text() == "38%" and "1 pending" in detail._legend.text()
-    assert detail._bar.parts == (2, 4, 1, 1) and (detail._speed.value.text(), detail._speed.unit.text()) == ("30.0", "chunks/min")
-    assert detail._grid.isVisibleTo(detail) and detail._grid_legend.toolTip() == "2 done · 4 assigned · 1 pending · 1 failed"
+    assert detail._bar.parts == (2, 0, 4, 1, 1) and (detail._speed.value.text(), detail._speed.unit.text()) == ("30.0", "chunks/min")
+    assert detail._grid.isVisibleTo(detail) and detail._grid_legend.toolTip() == "2 done · 0 computed · 4 assigned · 1 pending · 1 failed"
     assert detail._tabs.tabText(detail._tabs.indexOf(detail._running)) == "Tasks  5"
     # what a chunk takes over the tasks that ended, times the chunks a task carries, says which is slow
     assert "1 slow" in detail._tab_meta.text() and "12 chunks" in detail._tab_meta.text() and "10.0s" in detail._tab_meta.text()
@@ -690,13 +690,25 @@ def test_cards_and_grid_count_from_the_same_chunk_bytes():
     """The snapshot's counters are a moment older than the bytes: the bytes win, and every place adds up."""
     QApplication.instance() or QApplication([])
     job = _job(chunks_total=10, chunks_done=1, chunks_failed=0, chunks_running=9,  # stale counters
-               chunk_states=bytes([2, 2, 2, 3, 1, 1]))
-    assert (job.chunks_done, job.chunks_running, job.chunks_failed) == (3, 2, 1)
+               chunk_states=bytes([2, 2, 2, 3, 1, 4]))
+    assert (job.chunks_done, job.chunks_computed, job.chunks_running, job.chunks_failed) == (3, 1, 1, 1)
     detail = JobDetail()
     detail.set_job(job)
-    assert detail._bar.parts == (3, 2, 1, 4) and sum(detail._bar.parts) == 10
-    assert detail._grid_legend.toolTip() == "3 done · 2 assigned · 4 pending · 1 failed"
-    assert "2 assigned" in detail._legend.text() and "4 pending" in detail._legend.text()
+    assert detail._bar.parts == (3, 1, 1, 1, 4) and sum(detail._bar.parts) == 10
+    assert detail._grid_legend.toolTip() == "3 done · 1 computed · 1 assigned · 4 pending · 1 failed"
+    assert "1 computed" in detail._legend.text() and "4 pending" in detail._legend.text()
+
+
+def test_a_computed_chunk_has_its_own_color_until_it_is_delivered():
+    QApplication.instance() or QApplication([])
+    grid = ChunkGrid()
+    grid.resize(200, 200)
+    grid.set_groups(group_chunks(bytes([4, 2]), 2))
+    image = grid.grab().toImage()
+    computed, done = _colors()[4], _colors()[2]
+    centers = [grid._geometry[at][0].center().toPoint() for at in (0, 1)]
+    assert [image.pixelColor(at).rgb() for at in centers] == [computed.rgb(), done.rgb()]
+    assert computed.rgb() != done.rgb()
 
 
 def test_cancel_offers_to_keep_the_jobs_waiting_for_the_selected_one():
