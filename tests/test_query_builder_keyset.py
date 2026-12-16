@@ -96,10 +96,17 @@ def test_infinite_scroll_replaces_old_pages_and_counts_once(db, monkeypatch):
     _settle(app)  # the COUNT runs on a worker
     assert view._model.total_items == N_ROWS and view._model.total_is_exact
 
+    from threading import current_thread, main_thread
+
     monkeypatch.setattr(view._builder, "count", lambda: pytest.fail("scrolling must not COUNT"))
+    monkeypatch.setattr(view, "_schedule_infinite_autofill", lambda: None)  # only the ten manual page requests
+    fetch, threads = view._builder.fetch_window_after, []
+    monkeypatch.setattr(view._builder, "fetch_window_after", lambda cursor: threads.append(current_thread()) or fetch(cursor))
     for _ in range(10):
         view.load_next_page()
+        _settle(app)
 
+    assert len(threads) == 10 and main_thread() not in threads
     assert view._model.loaded_count == 2 * PAGE  # the window still slides
     assert view._model.window_start == 9 * PAGE
     assert view._model.total_items == N_ROWS

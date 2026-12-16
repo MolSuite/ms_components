@@ -1776,15 +1776,16 @@ class SmartTableView(QWidget):
     def _load_infinite_page(self, page_index: int) -> None:
         if page_index < 0 or self._loading_more or page_index in self._infinite_pages:
             return
+        builder = self._builder
         if page_index in self._infinite_page_cursors:
-            # Keyset from a known cursor: an index seek, stays on this thread.
-            self._store_infinite_page(
-                page_index, self._builder.fetch_window_after(self._infinite_page_cursors[page_index]))
+            cursor = self._infinite_page_cursors[page_index]
+            self._run_async(lambda: builder.fetch_window_after(cursor),
+                            lambda result: self._store_infinite_page(page_index, result), jump=True, quiet=True)
             return
         # A scrollbar jump: walk from the nearest known cursor before it, on a worker.
         anchor_page = max((page for page in self._infinite_page_cursors if page < page_index), default=0)
         anchor = self._infinite_page_cursors.get(anchor_page)
-        self._jump(lambda: self._builder.fetch_window_at(page_index, anchor, anchor_page),
+        self._jump(lambda: builder.fetch_window_at(page_index, anchor, anchor_page),
                    lambda result: self._store_infinite_page(page_index, result))
 
     def _store_infinite_page(self, page_index: int, result: tuple[list[dict], bool]) -> None:
