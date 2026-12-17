@@ -163,6 +163,12 @@ class JobMonitorState:
         return self.status == "completed" and not (self.chunks_total or self.chunks_settled)
 
     @property
+    def queued(self) -> bool:
+        """Running for the engine, but none of its chunks has started: it waits for room, behind
+        other jobs. A source that says what it is at is working, so not queued."""
+        return self.status == "running" and not (self.chunks_running or self.chunks_settled or self.note)
+
+    @property
     def label(self) -> str:
         """What the monitor calls it: the application's title, else the job's name, else its key."""
         return self.title or self.name or self.job_id[:8]

@@ -13,6 +13,7 @@ from PySide6.QtGui import QHelpEvent, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QAbstractSlider, QApplication
 
 from ms_components.ms_monitor.detail import ChunkGrid, JobDetail, _colors
+from ms_components.ms_monitor.jobs import JobList
 from ms_components.ms_monitor.models import FailureState, JobMonitorState, ProjectMonitorState, TaskMonitorState, group_chunks
 from ms_components.ms_monitor.polling import _Speeds
 from ms_components.ms_monitor.widget import MolSuiteMonitorWidget
@@ -271,6 +272,10 @@ def test_a_job_that_completed_with_nothing_to_run_says_so_and_not_completed():
     assert badge_of(done)[0] == "COMPLETED" and counts_label(done) == "2/2 · took 5s"
     assert badge_of(_job(status="failed", chunks_total=0, chunks_done=0, chunks_failed=0))[0] == "FAILED"
     assert badge_of(_job(status="running", chunks_total=0, chunks_done=0, chunks_failed=0))[0] == "RUNNING"
+    # Running for the engine with nothing started yet: it waits for room behind other jobs.
+    waiting = dict(status="running", chunks_done=0, chunks_failed=0, chunks_running=0)
+    assert badge_of(_job(**waiting))[0] == "QUEUED"
+    assert badge_of(_job(**waiting, note="reading the file"))[0] == "RUNNING"
 
 
 def test_the_detail_shows_the_numbers_the_tasks_and_the_failures_grouped():
@@ -727,3 +732,15 @@ def test_cancel_offers_to_keep_the_jobs_waiting_for_the_selected_one():
     assert calls == [("gen", {"keep_dependents": True})]
     widget._jobs_view.select_job("prep")  # nothing waits for it: a plain button
     assert widget._cancel_button.menu() is None
+
+
+def test_a_long_note_wraps_under_the_bar_and_the_row_grows():
+    QApplication.instance() or QApplication([])
+    jobs = JobList()
+    jobs.resize(360, 400)
+    waits = ", ".join(f"Prepare receptors {n}" for n in range(6))
+    jobs.set_jobs([_job(job_id="a", status="waiting", note="waits for " + waits, chunks_done=0, chunks_failed=0),
+                      _job(job_id="b")])
+    jobs.doItemsLayout()
+    tall, short = (jobs.visualItemRect(jobs.item(i)).height() for i in range(2))
+    assert short == 58 and tall > 58 + 20  # the whole note shows, on lines of its own
