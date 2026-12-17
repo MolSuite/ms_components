@@ -188,6 +188,44 @@ def test_the_bar_says_what_is_done_for_how_long_and_waits_with_nothing_to_count(
     assert steps.take("[2/2] pc2: ready") and steps.full() and steps.label.text() == "pc2: ready  ·  0:00"
 
 
+def test_a_download_has_its_own_bar_named_by_the_file_and_gone_with_its_step():
+    QApplication.instance() or QApplication([])
+    steps = _Steps(None)
+    steps.take("[1/3] install what AMDockVS needs")
+    assert not steps.take("  Downloading https://download.pytorch.org/whl/torch-2.9.1.whl (800.0 MB)")  # logged too
+    assert steps.take("Progress 0 of 838860800") and steps.download.isVisibleTo(steps)
+    assert steps.take("Progress 419430400 of 838860800")
+    assert steps.download.text() == "torch-2.9.1.whl  ·  400 of 800 MB"
+    steps.take("[2/3] install AMDockVS")
+    assert not steps.download.isVisibleTo(steps)
+
+
+def test_the_panel_holds_the_app_while_an_executor_starts():
+    QApplication.instance() or QApplication([])
+
+    class Busy:
+        def __init__(self):
+            self.go = threading.Event()
+
+        def executors(self):
+            return [{"name": "lab", "state": "off", "default": False, "kind": "ray", "hosts": ["pc2"], "why": ""}]
+
+        def activate(self, name, said):
+            self.go.wait(10)
+
+    ms = Busy()
+    panel = ExecutorsPanel(ms)
+    panel.show()
+    panel.buttons["lab"].click()
+    assert panel.windowModality() == Qt.WindowModality.ApplicationModal and panel.isVisible()
+    panel.reject()
+    assert panel.isVisible()  # not closed while it starts
+    ms.go.set()
+    assert _until(lambda: panel.windowModality() == Qt.WindowModality.NonModal)
+    panel.reject()
+    assert not panel.isVisible()
+
+
 def test_a_sync_stopped_by_a_lock_left_behind_unlocks_it_when_told_and_tries_again(tmp_path, monkeypatch):
     import json
 

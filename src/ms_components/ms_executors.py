@@ -114,9 +114,13 @@ def _value(editor: QWidget) -> Any:
 
 class _Steps(QWidget):
     """How far the preparation of a host got, what it is doing and for how long: moved by the
-    lines `[done/total] what` it says; `[0/0] what` is a wait with no steps to count."""
+    lines `[done/total] what` it says; `[0/0] what` is a wait with no steps to count. A second
+    bar follows the download in course, from pip's `Progress <bytes> of <total>` lines
+    (`--progress-bar raw`), named by the `Downloading <url> (<size>)` line before them."""
 
     _LINE = re.compile(r"\[(\d+)/(\d+)\] (.*)")
+    _BYTES = re.compile(r"Progress (\d+) of (\d+)")
+    _FILE = re.compile(r"\s*Downloading (\S+)")
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -125,9 +129,12 @@ class _Steps(QWidget):
         self.label = QLabel(self)
         self.bar = QProgressBar(self)
         self.bar.setTextVisible(False)
+        self.download = QProgressBar(self)
+        self.download.setVisible(False)
         layout.addWidget(self.label)
         layout.addWidget(self.bar)
-        self._what, self._since = "", 0.0
+        layout.addWidget(self.download)
+        self._what, self._since, self._file = "", 0.0, ""
         self._clock = QTimer(self)  # a step of minutes moves nothing else: the time spent says it is alive
         self._clock.setInterval(1000)
         self._clock.timeout.connect(self._tell)
@@ -135,11 +142,23 @@ class _Steps(QWidget):
 
     def take(self, line: str) -> bool:
         """Whether `line` was one of those, shown here then, not in the log."""
+        named = self._FILE.match(line)
+        if named:  # said in the log too
+            self._file = named[1].rsplit("/", 1)[-1]
+        got = self._BYTES.fullmatch(line.strip())
+        if got:
+            done, total = int(got[1]) >> 20, int(got[2]) >> 20  # MB: a QProgressBar holds an int
+            self.download.setRange(0, total)  # 0 of 0, size unknown: Qt shows it busy
+            self.download.setValue(done)
+            self.download.setFormat(f"{self._file}  ·  {done} of {total} MB" if total else f"{self._file}  ·  {done} MB")
+            self.download.setVisible(True)
+            return True
         found = self._LINE.fullmatch(line)
         if found:
             done, total, what = int(found[1]), int(found[2]), found[3]
             if what != self._what:
                 self._what, self._since = what, time.monotonic()
+                self.download.setVisible(False)  # a new step: its downloads are its own
             self.bar.setRange(0, total)  # 0 of 0: Qt shows it busy
             self.bar.setValue(done)
             self._tell()
@@ -659,6 +678,7 @@ class ExecutorsPanel(QDialog):
                 self.ended.emit(name, "")
 
         self._busy.add(name)
+        self._hold()
         self._waiting = f"[0/0] {'stopping' if stop else 'starting'} {name}"
         self.steps.take(self._waiting)
         self.refresh()
@@ -672,8 +692,31 @@ class ExecutorsPanel(QDialog):
         self.said.setVisible(True)
         self.said.appendPlainText(text)
 
+    def _hold(self) -> None:
+        """While an executor starts or stops (its hosts being prepared), the app waits: no job
+        is sent and no other executor is changed until it is ready."""
+        modality = Qt.WindowModality.ApplicationModal if self._busy else Qt.WindowModality.NonModal
+        if self.windowModality() == modality:
+            return
+        shown = self.isVisible()
+        self.hide()  # Qt applies a new modality on the next show
+        self.setWindowModality(modality)
+        if shown:
+            self.show()
+
+    def reject(self) -> None:  # Esc, the title bar's close
+        if not self._busy:
+            super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self._busy:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _ended(self, name: str, error: str) -> None:
         self._busy.discard(name)
+        self._hold()
         self.steps.setVisible(bool(self._busy))
         if error:
             self._say(f"{name}: {error}")
