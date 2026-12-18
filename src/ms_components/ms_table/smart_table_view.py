@@ -252,6 +252,7 @@ class SmartTableView(QWidget):
         # Bumped whenever the query changes: a worker's result from an older one is dropped.
         self._generation = 0
         self._jumps_in_flight = 0
+        self._fill_counting = None  # generation whose ensure_viewport_filled COUNT is in flight
         self._delivery = _Delivery(self)
         self._delivery.done.connect(lambda finish, result: finish(result))
         self._active_popup: QWidget | None = None
@@ -531,18 +532,30 @@ class SmartTableView(QWidget):
         Returns True when the viewport is full (or there is nothing else to fetch):
         the host then switches to "counters only" mode. False = still waiting, call
         again.
+
+        The COUNT runs off the GUI thread (behind a busy engine it can take seconds):
+        the reload happens when it lands, so a tick answers False (True when forced).
         """
-        loaded = self._model.loaded_count
-        capacity = self._viewport_row_capacity()
-        if loaded >= capacity:
+        if self._model.loaded_count >= self._viewport_row_capacity():
             return True
-        total = self._builder.count()
-        if not force and total < capacity:
-            return False  # not enough molecules yet to fill the view
-        if total <= loaded:
-            return force
-        self.refresh()
-        return force or self._model.loaded_count >= capacity
+        if self._fill_counting != self._generation:  # one COUNT in flight per query
+            self._fill_counting = self._generation
+
+            def count():
+                try:
+                    return self._builder.count()
+                except Exception:
+                    return None  # the next tick asks again
+
+            def landed(total) -> None:
+                self._fill_counting = None
+                if total is None or total <= self._model.loaded_count:
+                    return
+                if force or total >= self._viewport_row_capacity():
+                    self.refresh()
+
+            self._run_async(count, landed)
+        return force
 
     def refresh_preserving_view(self) -> None:
         vertical_scroll = self._table.verticalScrollBar().value()
