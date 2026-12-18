@@ -1012,7 +1012,8 @@ class JobDetail(QWidget):
 def _used(job: JobMonitorState, seconds: float) -> tuple[str, str, str]:
     """The memory, CPU and GPU lines of a job's summary: what it kept busy, of what it held. A
     campaign's job in a queue: what the queue's accounting says it used there."""
-    usage, memory = job.usage, f"{job.peak_mem_mb:,} MB" if job.peak_mem_mb else "—"
+    # The largest one task's (its worker and the program it ran), not the job's workers added up.
+    usage, memory = job.usage, f"{job.peak_mem_mb:,} MB, the largest task" if job.peak_mem_mb else "—"
     queue = (usage or {}).get("queue")
     if queue:
         return _queue_used(queue, memory)

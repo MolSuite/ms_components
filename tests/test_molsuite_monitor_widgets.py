@@ -744,3 +744,27 @@ def test_a_long_note_wraps_under_the_bar_and_the_row_grows():
     jobs.doItemsLayout()
     tall, short = (jobs.visualItemRect(jobs.item(i)).height() for i in range(2))
     assert short == 58 and tall > 58 + 20  # the whole note shows, on lines of its own
+
+
+def test_the_memory_chart_shows_this_apps_part_of_the_machine():
+    import sys
+    import time
+
+    QApplication.instance() or QApplication([])
+    from ms_components.ms_monitor.resources import Sample, _HostCard, _Reader
+
+    child = subprocess.Popen([sys.executable, "-c", "b = bytearray(200 << 20); b[::4096] = b'1' * len(b[::4096]); input()"],
+                     stdin=subprocess.PIPE)
+    try:
+        time.sleep(1.0)
+        sample = _Reader("").read()  # this machine: the app and what it started
+    finally:
+        child.kill()
+    assert sample.own_gb is not None and 0.2 < sample.own_gb < sample.mem_used_gb
+    card = _HostCard("here", "", "local", [], 30)
+    card.apply(Sample(cpu=10, mem=50, mem_used_gb=16, mem_total_gb=32, own_gb=4))
+    assert card.mem.own[-1] == 12.5 and card.mem.note == "app 4.0 · 16.0/32 GB"
+    card.apply(Sample(cpu=10, mem=50, mem_used_gb=16, mem_total_gb=32))  # a remote host: the machine only
+    assert card.mem.own[-1] is None and card.mem.note == "16.0/32 GB"
+    card.mem.resize(240, 80)
+    card.mem.grab()  # paints both areas

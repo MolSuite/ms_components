@@ -69,6 +69,7 @@ class Sample:
     via: str = ""  # "Ray" when its metrics said it
     nodes: list[dict] = field(default_factory=list)  # a queue's: see `ms_flow.remote.read_nodes`
     hardware: dict = field(default_factory=dict)  # `cpu` (its name), `threads`, `gpus` (a name per card)
+    own_gb: float | None = None  # this app and every process it started (its workers, their programs): this machine only
 
 
 def parse_hardware(text: str) -> dict:
@@ -226,7 +227,7 @@ class _Reader:
             if self._psutil is not None:
                 memory = self._psutil.virtual_memory()
                 return Sample(self._psutil.cpu_percent(None), memory.percent, (memory.total - memory.available) / 1024**3,
-                              memory.total / 1024**3, _local_gpus())
+                              memory.total / 1024**3, _local_gpus(), own_gb=_own_gb(self._psutil))
             if self._metrics is not None:
                 self._url = self._url or self._metrics()
                 if self._url:
@@ -244,23 +245,45 @@ class _Reader:
             return Sample(error=said.splitlines()[-1] if said else type(error).__name__)
 
 
+def _own_gb(psutil) -> float | None:
+    """The memory of this process and of every process it started, in GB.
+
+    ponytail: resident sizes added, so a library mapped in every worker counts once per worker
+    (tens of MB each); PSS (`memory_full_info`) if that matters, it reads every mapping.
+    """
+    try:
+        me = psutil.Process()
+        family = [me, *me.children(recursive=True)]
+    except psutil.Error:
+        return None
+    total = 0
+    for process in family:
+        try:
+            total += process.memory_info().rss
+        except psutil.Error:  # it ended meanwhile
+            pass
+    return total / 1024**3
+
+
 class Sparkline(QWidget):
     """One measure of one host over time, 0-100 %: a label row (the name, the value now), then the
     area under the line on a sunken panel. Hovering says the value under the pointer and how long
-    ago it was."""
+    ago it was. With `own` pushed too, the part of it that is this app's is a darker area below."""
 
     _TOP = 18  # the label row
 
     def __init__(self, title: str, parent=None, *, icon: str = "", tip: str = ""):
         super().__init__(parent)
         self.title, self.values, self.interval, self.note = title, deque(maxlen=_HISTORY), 5, ""
+        self.own: deque = deque(maxlen=_HISTORY)  # the part of each value that is this app's, or None
         self.icon, self.tip = icon, tip  # drawn before the name; what the measure is, over the label row
         self.setMinimumSize(120, 70)
         self.setMouseTracking(True)
 
-    def push(self, value: float | None, note: str = "") -> None:
-        """`note` is said instead of the percent, when given."""
+    def push(self, value: float | None, note: str = "", own: float | None = None) -> None:
+        """`note` is said instead of the percent, when given; `own`, the part of `value` that is this app's."""
         self.values.append(value)
+        self.own.append(own)
         self.note = note
         self.update()
 
@@ -295,21 +318,28 @@ class Sparkline(QWidget):
         p.drawLine(QPointF(4, chart.center().y()), QPointF(w - 4, chart.center().y()))  # the 50 %
         start = _HISTORY - len(self.values)
         bottom = h - 1
-        points = [QPointF(self._x(start + i), bottom - (chart.height() - 3) * min(100.0, v) / 100.0)
-                  for i, v in enumerate(self.values) if v is not None]
+
+        def line(values) -> list[QPointF]:
+            return [QPointF(self._x(start + i), bottom - (chart.height() - 3) * min(100.0, v) / 100.0)
+                    for i, v in enumerate(values) if v is not None]
+
+        points = line(self.values)
         if len(points) < 2:
             return
         accent = pal.color(QPalette.ColorRole.Highlight)
-        area = QPainterPath(QPointF(points[0].x(), bottom))
-        for point in points:
-            area.lineTo(point)
-        area.lineTo(QPointF(points[-1].x(), bottom))
-        fill = QColor(accent)
-        fill.setAlphaF(0.38)
         clip = QPainterPath()
         clip.addRoundedRect(chart, 4, 4)
         p.setClipPath(clip)
-        p.fillPath(area, fill)
+        for series, alpha in ((points, 0.38), (line(self.own), 0.75)):
+            if len(series) < 2:
+                continue
+            area = QPainterPath(QPointF(series[0].x(), bottom))
+            for point in series:
+                area.lineTo(point)
+            area.lineTo(QPointF(series[-1].x(), bottom))
+            fill = QColor(accent)
+            fill.setAlphaF(alpha)
+            p.fillPath(area, fill)
         p.setPen(QPen(accent, 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPolyline(points)
 
@@ -320,8 +350,9 @@ class Sparkline(QWidget):
         index = round(event.position().x() / max(1.0, self.width()) * (_HISTORY - 1)) - (_HISTORY - len(self.values))
         if 0 <= index < len(self.values) and self.values[index] is not None:
             ago = (len(self.values) - 1 - index) * self.interval
-            QToolTip.showText(event.globalPosition().toPoint(),
-                              f"{self.title}: {self.values[index]:.0f}% · {ago}s ago" if ago else f"{self.title}: {self.values[index]:.0f}% · now", self)
+            own = self.own[index]
+            said = f"{self.title}: {self.values[index]:.0f}%" + ("" if own is None else f" · this app {own:.0f}%")
+            QToolTip.showText(event.globalPosition().toPoint(), f"{said} · {ago}s ago" if ago else f"{said} · now", self)
         else:
             QToolTip.hideText()
 
@@ -404,7 +435,8 @@ class _HostCard(QFrame):
         else:
             self.cpu, self.mem, self.gpu = (
                 Sparkline("CPU", page, icon="cpu", tip="CPU use of the whole machine, by every program on it"),
-                Sparkline("Memory", page, icon="memory", tip="Memory (RAM) in use on the machine, by every program on it"),
+                Sparkline("Memory", page, icon="memory", tip="Memory (RAM) in use on the machine, by every program on it; "
+                                "the darker area is this app's: it, its workers and the programs they run"),
                 Sparkline("GPU", page, icon="gpu", tip="GPU use: the mean over the machine's cards"))
             for chart in (self.cpu, self.mem, self.gpu):
                 chart.interval = interval or 0
@@ -465,7 +497,9 @@ class _HostCard(QFrame):
             self._list(sample.nodes)
             return
         self.cpu.push(sample.cpu)
-        self.mem.push(sample.mem, f"{sample.mem_used_gb:.1f}/{sample.mem_total_gb:.0f} GB")
+        own = sample.own_gb
+        self.mem.push(sample.mem, ("" if own is None else f"app {own:.1f} · ") + f"{sample.mem_used_gb:.1f}/{sample.mem_total_gb:.0f} GB",
+                      None if own is None or not sample.mem_total_gb else 100.0 * own / sample.mem_total_gb)
         if sample.gpus:  # ponytail: the mean over the cards; one chart per card when a host has several that differ
             util = sum(g[0] for g in sample.gpus) / len(sample.gpus)
             self.gpu.title = f"GPU {len(sample.gpus)}×"
