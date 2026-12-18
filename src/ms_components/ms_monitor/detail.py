@@ -39,10 +39,11 @@ from ms_components.theme import font
 SLOW = 2.5  # a task that has run this many times what its chunks take on average reads as slow
 
 # ms_flow's chunk byte: 0 pending, 1 assigned (in a task), 2 done, 3 failed, 4 computed (its result on
-# the way to the app, which writes it; done once delivered). "assigned", not "running": what runs is
+# the way to the app, which writes it; done once delivered: shown as "writing", "computed" reads as done). "assigned", not "running": what runs is
 # a task (`tasks_running`, "executing"), and one carries several chunks.
-_STATES = ("pending", "assigned", "done", "failed", "computed")
+_STATES = ("pending", "assigned", "done", "failed", "writing")
 _LEGEND = (2, 4, 1, 0, 3)
+_TABLE = (2, 4, 1, 0)  # the progress card's counts, in the bar's order
 _CHUNK_COUNTS = tuple(tuple(int(at == state) for at in range(5)) for state in range(5))
 
 
@@ -530,8 +531,21 @@ class JobDetail(QWidget):
         self._progress = _Kpi("Progress", self)
         self._pct = QLabel(self._progress)
         self._progress.grid.addWidget(self._pct, 0, 1, Qt.AlignRight)
-        self._legend = _muted("", 11.5)
-        self._progress.grid.addWidget(self._legend, 1, 1, Qt.AlignRight | Qt.AlignVCenter)
+        # Counts as a two-line table (number over its label), fixed columns so nothing jumps as they
+        # change; failed has its own card.
+        legend = QGridLayout()
+        legend.setHorizontalSpacing(14)
+        legend.setVerticalSpacing(0)
+        self._legend: dict[int, tuple[QLabel, QLabel]] = {}
+        for column, at in enumerate(_TABLE):
+            number, name = QLabel(self._progress), _muted("", 11)
+            number.setStyleSheet("font-size:13px; font-weight:600;")
+            legend.addWidget(number, 0, column, Qt.AlignRight)
+            legend.addWidget(name, 1, column, Qt.AlignRight)
+            self._legend[at] = number, name
+        self._progress.grid.removeWidget(self._progress.sub)
+        self._progress.grid.addWidget(self._progress.sub, 2, 0)
+        self._progress.grid.addLayout(legend, 1, 1, 2, 1, Qt.AlignRight | Qt.AlignVCenter)
         self._bar = _StackBar(self._progress)
         self._progress.grid.addWidget(self._bar, 3, 0, 1, 2)
         self._speed = _Kpi("Throughput", self)
@@ -684,7 +698,8 @@ class JobDetail(QWidget):
             for kpi in (self._left, self._progress, self._speed, self._failed):
                 kpi.set("—")
             self._pct.setText("")
-            self._legend.setText("")
+            for number, _ in self._legend.values():
+                number.setText("")
             self._bar.parts, self._trend.values = (0, 0, 0, 0, 0), []
             self._show_grid(None)
             self._tasks.clear()
@@ -730,9 +745,10 @@ class JobDetail(QWidget):
         self._pct.setText(f"{pct:.1f}%" if pct < 10 else f"{pct:.0f}%")
         self._pct.setStyleSheet(f"color:{done_hue}; font-weight:650; font-size:12px;")
         colors = _colors()
-        said = [(job.chunks_done, 2, "done"), (job.chunks_computed, 4, "computed"), (job.chunks_running, 1, "assigned"),
-                (job.chunks_failed, 3, "failed"), (pending, 0, "pending")]
-        self._legend.setText("&nbsp;&nbsp;&nbsp;".join(_swatch(colors[at], f"{many:,} {what}") for many, at, what in said if many))
+        for at, many in zip(_TABLE, (job.chunks_done, job.chunks_computed, job.chunks_running, pending)):
+            number, name = self._legend[at]
+            number.setText(f"{many:,}")
+            name.setText(_swatch(colors[at], _STATES[at]))
         self._bar.parts = (job.chunks_done, job.chunks_computed, job.chunks_running, job.chunks_failed, pending)
         self._bar.update()
         speed = format_speed(job.throughput_eps)
@@ -992,7 +1008,7 @@ class JobDetail(QWidget):
             f"{job.started_at:%Y-%m-%d %H:%M:%S}" if job.started_at else "—",
             f"{job.finished_at:%Y-%m-%d %H:%M:%S}" if job.finished_at else "—",
             format_elapsed((end - job.started_at).total_seconds()) if job.started_at else "—",
-            f"{job.chunks_done:,} done · " + (f"{job.chunks_computed:,} computed · " if job.chunks_computed else "")
+            f"{job.chunks_done:,} done · " + (f"{job.chunks_computed:,} writing · " if job.chunks_computed else "")
             + f"{job.chunks_failed:,} failed · {job.chunks_total:,} in all",
             f"{job.chunks_retried:,}",
             format_speed(job.throughput_eps) + (f" · {format_speed(job.items_eps)} {job.items_unit}" if job.items_unit else "")
