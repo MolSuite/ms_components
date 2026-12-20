@@ -15,6 +15,10 @@ Names beginning with an underscore are implementation details.
 
 ::: ms_components.ms_executors
 
+## Libraries
+
+::: ms_components.ms_libraries
+
 ## Projects
 
 ::: ms_components.ms_projects
