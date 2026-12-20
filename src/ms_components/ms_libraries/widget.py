@@ -102,7 +102,7 @@ class LibrariesWidget(QWidget):
             button.setEnabled(chosen)
 
     def _error(self, message):
-        QMessageBox.critical(self, "Library", message)
+        QMessageBox.critical(self, "Library", str(message))  # run_async gives the exception
 
     def refresh(self):
         self._run(lambda: _list(self._app_id), self._listed, self._error)
