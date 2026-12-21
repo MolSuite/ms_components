@@ -61,3 +61,10 @@ def test_an_app_picks_among_its_own_libraries_of_some_types():
     assert widget.selected_path() == str(library_home() / "mine")
     widget.items.itemDoubleClicked.emit(widget.items.item(0, 0))
     assert chosen == [str(library_home() / "mine")]
+
+
+def test_types_given_with_titles_show_the_title():
+    create_library("mine", app_id="appA", type_id="appA.things")
+    widget = LibrariesWidget(app_id="appA", type_ids={"appA.things": "Things"}, manage=False)
+    widget.refresh()
+    assert widget.items.item(0, 2).text() == "Things"

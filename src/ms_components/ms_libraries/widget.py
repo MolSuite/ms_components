@@ -1,6 +1,8 @@
 """The libraries registered in MolSuite (`ms_flow.library`): a manager, or an app's picker."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from pathlib import Path
 
 from ms_flow import library
@@ -39,7 +41,8 @@ def _list(app_id=None):
 class LibrariesWidget(QWidget):
     """The libraries, filtered by app. ``run(function, on_success, on_error=None)`` runs
     ``function`` off the GUI thread (default: right away). An app picking one of its own passes
-    ``app_id`` (no app filter), the ``type_ids`` it reads and ``manage=False`` (no rename or
+    ``app_id`` (no app filter), the ``type_ids`` it reads (a mapping: id -> the title shown) and
+    ``manage=False`` (no rename or
     delete); a double click emits ``library_chosen`` with the library folder."""
 
     library_chosen = Signal(str)
@@ -49,6 +52,7 @@ class LibrariesWidget(QWidget):
         self._run = run or _run_now
         self._app_id = app_id
         self._type_ids = None if type_ids is None else set(type_ids)
+        self._type_titles = dict(type_ids) if isinstance(type_ids, Mapping) else {}
         self._found = []
         layout = QVBoxLayout(self)
         heading = QHBoxLayout()
@@ -129,7 +133,7 @@ class LibrariesWidget(QWidget):
         selected = self.selected()
         self.items.setRowCount(len(shown))
         for n, (row, info) in enumerate(shown):
-            values = (row.name, row.app_id, row.type_id, str(info["revision"]) if info else "",
+            values = (row.name, row.app_id, self._type_titles.get(row.type_id, row.type_id), str(info["revision"]) if info else "",
                       QLocale().formattedDataSize(info["n_bytes"]) if info else "missing",
                       row.updated_at.strftime("%Y-%m-%d %H:%M"), row.path)
             for col, text in enumerate(values):
