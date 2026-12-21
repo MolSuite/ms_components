@@ -68,3 +68,31 @@ def test_types_given_with_titles_show_the_title():
     widget = LibrariesWidget(app_id="appA", type_ids={"appA.things": "Things"}, manage=False)
     widget.refresh()
     assert widget.items.item(0, 2).text() == "Things"
+
+
+def test_details_show_the_card_to_edit_and_the_log(monkeypatch):
+    from ms_flow.library import library_card
+    from ms_components.ms_libraries.widget import LibraryDetails
+
+    create_library("mine", app_id="appA", type_id="appA.things", description="Some things")
+    with edit_library(library_home() / "mine", note={"action": "export", "n": 4}):
+        pass
+    widget = LibrariesWidget()
+    widget.refresh()
+    assert not widget.details_button.isEnabled()
+    widget.items.selectRow(0)
+    shown = []
+    monkeypatch.setattr(LibraryDetails, "exec", lambda self: shown.append(self) or LibraryDetails.Accepted)
+    widget.details_button.click()
+    details, = shown
+    assert details.fields["description"].toPlainText() == "Some things"
+    assert "export" in details.log.item(0).text() and "4" in details.log.item(0).text()
+    details.fields["license"].setText("CC0")
+    details.save()
+    assert library_card(library_home() / "mine")["license"] == "CC0"
+
+    picker = LibrariesWidget(manage=False)  # a picker reads the card, it does not write it
+    picker.refresh()
+    picker.items.selectRow(0)
+    picker.details_button.click()
+    assert shown[-1].fields["license"].isReadOnly() and shown[-1].save_button.isHidden()

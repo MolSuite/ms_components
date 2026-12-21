@@ -9,8 +9,9 @@ from ms_flow import library
 from PySide6.QtCore import QLocale, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMessageBox, QPushButton,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
+    QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 COLUMNS = ("Name", "App", "Type", "Revision", "Size", "Updated", "Folder")
@@ -83,16 +84,18 @@ class LibrariesWidget(QWidget):
         self.items.itemDoubleClicked.connect(lambda item: self.library_chosen.emit(item.data(Qt.UserRole)[1]))
         layout.addWidget(self.items, 1)
         actions = QHBoxLayout()
+        self.details_button = QPushButton("Details…")
         self.edit_button = QPushButton("Edit…")
         self.rename_button = QPushButton("Rename…")
         self.delete_button = QPushButton("Delete…")
         self.folder_button = QPushButton("Open folder")
-        for button, callback in ((self.edit_button, lambda: self.edit_requested.emit(self.selected_path())),
+        for button, callback in ((self.details_button, self.show_details), (self.edit_button, lambda: self.edit_requested.emit(self.selected_path())),
                                  (self.rename_button, self.rename_selected), (self.delete_button, self.delete_selected),
                                  (self.folder_button, self.open_folder)):
             button.clicked.connect(callback)
             actions.addWidget(button)
         self.edit_button.setVisible(editable)
+        self._manage = manage
         self.rename_button.setVisible(manage)
         self.delete_button.setVisible(manage)
         actions.addStretch()
@@ -108,7 +111,7 @@ class LibrariesWidget(QWidget):
 
     def _update_actions(self):
         chosen = self.selected() is not None
-        for button in (self.edit_button, self.rename_button, self.delete_button, self.folder_button):
+        for button in (self.details_button, self.edit_button, self.rename_button, self.delete_button, self.folder_button):
             button.setEnabled(chosen)
 
     def _error(self, message):
@@ -171,6 +174,54 @@ class LibrariesWidget(QWidget):
         if answer == QMessageBox.Yes:
             self._run(lambda: library.delete_library(chosen[0]), lambda _: self.refresh(), self._error)
 
+    def show_details(self):
+        if (path := self.selected_path()) is None:
+            return
+        name = self.items.item(self.items.currentRow(), 0).text()
+        self._run(lambda: (library.library_card(path), library.library_log(path)),
+                  lambda found: LibraryDetails(path, name, *found, editable=self._manage, parent=self).exec(),
+                  self._error)
+
     def open_folder(self):
         if (chosen := self.selected()) is not None and Path(chosen[1]).is_dir():
             QDesktopServices.openUrl(QUrl.fromLocalFile(chosen[1]))
+
+
+class LibraryDetails(QDialog):
+    """A library's card (description, license, citation; written with ``editable``) and its log."""
+
+    def __init__(self, path: str, name: str, card: dict, log: list[dict], *, editable: bool = True, parent=None):
+        super().__init__(parent)
+        self.path = path
+        self.setWindowTitle(f"Library — {name}")
+        self.resize(640, 520)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.fields = {"description": QPlainTextEdit(card["description"], self),
+                       "license": QLineEdit(card["license"], self),
+                       "citation": QPlainTextEdit(card["citation"], self)}
+        for key, field in self.fields.items():
+            field.setReadOnly(not editable)
+            form.addRow(key.capitalize(), field)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("History", self))
+        self.log = QListWidget(self)
+        for line in reversed(log):  # newest first
+            rest = ", ".join(f"{k}: {v}" for k, v in line.items() if k not in ("revision", "at") and v not in (None, ""))
+            self.log.addItem(f"Revision {line['revision']} · {line['at'][:16].replace('T', ' ')} UTC · {rest}".rstrip(" ·"))
+        layout.addWidget(self.log, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
+        self.save_button = buttons.addButton("Save card", QDialogButtonBox.AcceptRole)
+        self.save_button.setVisible(editable)
+        self.save_button.clicked.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def save(self):
+        card = {k: f.toPlainText() if isinstance(f, QPlainTextEdit) else f.text() for k, f in self.fields.items()}
+        try:
+            library.set_library_card(self.path, card)
+        except Exception as exc:  # noqa: BLE001 - Busy while another edits; shown to the user
+            QMessageBox.critical(self, "Library", str(exc))
+            return
+        self.accept()
