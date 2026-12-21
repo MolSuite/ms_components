@@ -43,11 +43,14 @@ class LibrariesWidget(QWidget):
     ``function`` off the GUI thread (default: right away). An app picking one of its own passes
     ``app_id`` (no app filter), the ``type_ids`` it reads (a mapping: id -> the title shown) and
     ``manage=False`` (no rename or
-    delete); a double click emits ``library_chosen`` with the library folder."""
+    delete); a double click emits ``library_chosen`` with the library folder. An app that edits
+    its libraries passes ``editable=True``: Edit… emits ``edit_requested`` with the folder."""
 
     library_chosen = Signal(str)
+    edit_requested = Signal(str)
 
-    def __init__(self, *, run=None, app_id: str | None = None, type_ids=None, manage: bool = True, parent=None):
+    def __init__(self, *, run=None, app_id: str | None = None, type_ids=None, manage: bool = True,
+                 editable: bool = False, parent=None):
         super().__init__(parent)
         self._run = run or _run_now
         self._app_id = app_id
@@ -80,13 +83,16 @@ class LibrariesWidget(QWidget):
         self.items.itemDoubleClicked.connect(lambda item: self.library_chosen.emit(item.data(Qt.UserRole)[1]))
         layout.addWidget(self.items, 1)
         actions = QHBoxLayout()
+        self.edit_button = QPushButton("Edit…")
         self.rename_button = QPushButton("Rename…")
         self.delete_button = QPushButton("Delete…")
         self.folder_button = QPushButton("Open folder")
-        for button, callback in ((self.rename_button, self.rename_selected), (self.delete_button, self.delete_selected),
+        for button, callback in ((self.edit_button, lambda: self.edit_requested.emit(self.selected_path())),
+                                 (self.rename_button, self.rename_selected), (self.delete_button, self.delete_selected),
                                  (self.folder_button, self.open_folder)):
             button.clicked.connect(callback)
             actions.addWidget(button)
+        self.edit_button.setVisible(editable)
         self.rename_button.setVisible(manage)
         self.delete_button.setVisible(manage)
         actions.addStretch()
@@ -102,7 +108,7 @@ class LibrariesWidget(QWidget):
 
     def _update_actions(self):
         chosen = self.selected() is not None
-        for button in (self.rename_button, self.delete_button, self.folder_button):
+        for button in (self.edit_button, self.rename_button, self.delete_button, self.folder_button):
             button.setEnabled(chosen)
 
     def _error(self, message):
