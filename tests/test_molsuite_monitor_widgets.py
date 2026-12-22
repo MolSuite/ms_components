@@ -746,25 +746,71 @@ def test_a_long_note_wraps_under_the_bar_and_the_row_grows():
     assert short == 58 and tall > 58 + 20  # the whole note shows, on lines of its own
 
 
-def test_the_memory_chart_shows_this_apps_part_of_the_machine():
+def test_the_charts_show_this_apps_part_of_the_machine():
     import sys
     import time
 
     QApplication.instance() or QApplication([])
     from ms_components.ms_monitor.resources import Sample, _HostCard, _Reader
 
-    child = subprocess.Popen([sys.executable, "-c", "b = bytearray(200 << 20); b[::4096] = b'1' * len(b[::4096]); input()"],
-                     stdin=subprocess.PIPE)
+    reader = _Reader("")  # this machine: the app and what it started
+    child = subprocess.Popen([sys.executable, "-c", "b = bytearray(200 << 20); b[::4096] = b'1' * len(b[::4096])\nwhile True: pass"])
     try:
+        assert reader.read().own_cpu is None  # the first read only starts the count
         time.sleep(1.0)
-        sample = _Reader("").read()  # this machine: the app and what it started
+        sample = reader.read()
     finally:
         child.kill()
-    assert sample.own_gb is not None and 0.2 < sample.own_gb < sample.mem_used_gb
+        child.wait()
+    assert 0.2 < sample.own_gb < sample.mem_used_gb
+    assert 0 < sample.own_cpu <= sample.cpu
+
     card = _HostCard("here", "", "local", [], 30)
-    card.apply(Sample(cpu=10, mem=50, mem_used_gb=16, mem_total_gb=32, own_gb=4))
-    assert card.mem.own[-1] == 12.5 and card.mem.note == "app 4.0 · 16.0/32 GB"
-    card.apply(Sample(cpu=10, mem=50, mem_used_gb=16, mem_total_gb=32))  # a remote host: the machine only
-    assert card.mem.own[-1] is None and card.mem.note == "16.0/32 GB"
-    card.mem.resize(240, 80)
-    card.mem.grab()  # paints both areas
+    card.apply(Sample(cpu=40, mem=50, mem_used_gb=16, mem_total_gb=32, own_cpu=10, own_gb=4,
+                      gpus=[(80, 3072, 6144), (0, 0, 6144)], own_gpus=[(60, 1024), (0, 0)]))
+    cpu, gpu = card.charts
+    assert cpu.reads[-1] == ((40, 10), (50.0, 12.5)) and cpu.memory_note == ("4.0", "16 GB")
+    assert gpu.reads[-1] == ((40, 30), (25.0, 100 / 12)) and gpu.load == "GPU 2×"
+    card.apply(Sample(cpu=40, mem=50, mem_used_gb=16, mem_total_gb=32))  # a remote host: the machine only
+    assert cpu.reads[-1] == ((40, None), (50.0, None)) and cpu.memory_note == ("", "16 GB")
+    for chart in card.charts:
+        chart.resize(240, 80)
+        chart.grab()
+
+
+def test_the_charts_change_layout_while_shown():
+    QApplication.instance() or QApplication([])
+    from ms_components.ms_monitor.resources import HostsStrip
+
+    strip = HostsStrip(hosts=lambda: [("here", "", "local", [], None)])
+    strip.show()
+    names = lambda: [(chart.load, chart.memory) for chart in strip._cards["here"].charts]  # noqa: E731
+    assert names() == [("CPU", "RAM"), ("GPU", "VRAM")]
+    strip.set_charts("separate")
+    assert names() == [("CPU", ""), ("", "RAM"), ("GPU", ""), ("", "VRAM")]
+    strip.close()
+
+
+def test_a_bar_keeps_its_reads_as_the_chart_moves():
+    QApplication.instance() or QApplication([])
+    from ms_components.ms_monitor.resources import _HISTORY, UsageChart
+
+    chart = UsageChart("CPU")
+    for value in range(_HISTORY + 1):  # one more than it keeps
+        chart.push((value, None))
+    before = [bar[1:] for bar in chart._bars(4)]
+    chart.push((99, None))
+    assert [bar[1:] for bar in chart._bars(4)][1:-1] == before[1:-1]
+
+
+def test_the_gpu_part_of_this_app_is_read_by_the_name_of_the_column():
+    from ms_components.ms_monitor.resources import parse_pmon
+
+    said = ("# gpu         pid   type     sm    mem    enc    dec    jpg    ofa     fb   ccpm    command\n"
+            "# Idx           #    C/G      %      %      %      %      %      %     MB     MB    name\n"
+            "    0         10     C     30      4      -      -      -      -    500      0    vina\n"
+            "    0         11     C      -      -      -      -      -      -     40      0    vina\n"
+            "    1         10     C      5      0      -      -      -      -    100      0    vina\n"
+            "    0         99     G     20      1      -      -      -      -    300      0    Xorg\n"
+            "    1          -     -      -      -      -      -      -      -      -      -    -\n")
+    assert parse_pmon(said, {10, 11}, 2) == [(30, 540), (5, 100)]

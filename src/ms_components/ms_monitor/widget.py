@@ -211,6 +211,10 @@ class MolSuiteMonitorWidget(QWidget):
         self._jobs_view.select_job(job_id)
         self._jobs_view.scrollToItem(self._jobs_view.currentItem())
 
+    def set_charts(self, charts: str) -> None:
+        """The layout of the machines' charts: see `MonitorConfig.charts`."""
+        self._hosts.set_charts(charts)
+
     def attach_bridge(self, bridge) -> None:
         if self._bridge is bridge:
             return
