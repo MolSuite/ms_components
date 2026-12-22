@@ -268,7 +268,8 @@ def _own_gb(psutil) -> float | None:
 class Sparkline(QWidget):
     """One measure of one host over time, 0-100 %: a label row (the name, the value now), then the
     area under the line on a sunken panel. Hovering says the value under the pointer and how long
-    ago it was. With `own` pushed too, the part of it that is this app's is a darker area below."""
+    ago it was. With `own` pushed too, the part of it that is this app's is the colored area and the
+    whole measure a neutral line over it."""
 
     _TOP = 18  # the label row
 
@@ -330,18 +331,24 @@ class Sparkline(QWidget):
         clip = QPainterPath()
         clip.addRoundedRect(chart, 4, 4)
         p.setClipPath(clip)
-        for series, alpha in ((points, 0.38), (line(self.own), 0.75)):
-            if len(series) < 2:
-                continue
-            area = QPainterPath(QPointF(series[0].x(), bottom))
-            for point in series:
-                area.lineTo(point)
-            area.lineTo(QPointF(series[-1].x(), bottom))
-            fill = QColor(accent)
-            fill.setAlphaF(alpha)
-            p.fillPath(area, fill)
+        own = line(self.own)
+        # With this app's part known, it is the colored area and the whole machine only a neutral line
+        # over it, so the two never read as the same series; without it, the measure is the area.
+        main = own if len(own) >= 2 else points
+        area = QPainterPath(QPointF(main[0].x(), bottom))
+        for point in main:
+            area.lineTo(point)
+        area.lineTo(QPointF(main[-1].x(), bottom))
+        fill = QColor(accent)
+        fill.setAlphaF(0.38)
+        p.fillPath(area, fill)
         p.setPen(QPen(accent, 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPolyline(points)
+        p.drawPolyline(main)
+        if main is own:
+            total = QColor(pal.color(QPalette.ColorRole.Text))
+            total.setAlphaF(0.6)
+            p.setPen(QPen(total, 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPolyline(points)
 
     def mouseMoveEvent(self, event):
         if event.position().y() < self._TOP and self.tip:
@@ -436,7 +443,8 @@ class _HostCard(QFrame):
             self.cpu, self.mem, self.gpu = (
                 Sparkline("CPU", page, icon="cpu", tip="CPU use of the whole machine, by every program on it"),
                 Sparkline("Memory", page, icon="memory", tip="Memory (RAM) in use on the machine, by every program on it; "
-                                "the darker area is this app's: it, its workers and the programs they run"),
+                                "the colored area is this app's (it, its workers and the programs they run), "
+                                "the gray line the whole machine"),
                 Sparkline("GPU", page, icon="gpu", tip="GPU use: the mean over the machine's cards"))
             for chart in (self.cpu, self.mem, self.gpu):
                 chart.interval = interval or 0
