@@ -1,8 +1,10 @@
 from pathlib import Path
 
+import shiboken6
 from ms_flow.api import PydanticConfiguration
 from pydantic import BaseModel, Field
-from PySide6.QtWidgets import QApplication, QCheckBox, QSpinBox
+from PySide6.QtCore import QEvent
+from PySide6.QtWidgets import QApplication, QCheckBox, QSpinBox, QVBoxLayout
 
 from ms_components.ms_settings import AppSettingsPanel
 
@@ -186,3 +188,14 @@ def test_tree_navigation_search_and_breadcrumb(tmp_path):
         assert panel._items["deep/protonation/openbabel"].isHidden() is False
     finally:
         panel.deleteLater()
+
+
+def test_the_application_filter_ignores_a_deleted_object():
+    """At exit Qt hands over objects already deleted; failing on them ate all the memory."""
+    app = QApplication.instance() or QApplication([])
+    panel = AppSettingsPanel()
+    gone = QVBoxLayout()
+    shiboken6.delete(gone)
+    assert panel.eventFilter(gone, QEvent(QEvent.Type.User)) is False
+    panel.close()
+    del app

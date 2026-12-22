@@ -325,7 +325,10 @@ class AppSettingsPanel(QWidget):
             and self.stack.isAncestorOf(watched)
         ):
             self._clear_highlight()
-        return super().eventFilter(watched, event)
+        # Not super().eventFilter(): this filter sees the whole application, and while Qt is
+        # torn down that call fails on deleted objects, each error wrapping the one before it,
+        # until the process has eaten the machine's memory.
+        return False
 
     def set_close_action(self, callback) -> None:
         """Show a Close button in the footer wired to ``callback`` (used by the host
