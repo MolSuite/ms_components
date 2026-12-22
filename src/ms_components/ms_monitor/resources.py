@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QStackedWidget, QToolButton,
                                QToolTip, QVBoxLayout, QWidget)
@@ -321,19 +321,20 @@ def _own(psutil) -> tuple[set[int], float, float]:
 class UsageChart(QWidget):
     """A load and a memory of one host over time, on one 0-100 % scale: the load (CPU, GPU) as bars,
     the memory (RAM, VRAM) as a line. Gray is the whole machine, the highlight color the part of it
-    that is this app's; a host that does not say that part is all gray. Hovering says the values
-    under the pointer. Without `load` or without `memory`, only the other one."""
+    that is this app's; a host that does not say that part is all gray. Hovering the chart says the
+    values under the pointer; over its label row, the tooltip is the one of the card. Without `load` or without `memory`, only the other one."""
 
     _TOP = 18  # the label row
     _BAR = 5  # px, the least a bar and its gap take: a narrow chart joins several reads in one
 
-    def __init__(self, load: str = "", memory: str = "", parent=None, *, tip: str = ""):
+    def __init__(self, load: str = "", memory: str = "", parent=None):
         super().__init__(parent)
-        self.load, self.memory, self.tip, self.interval = load, memory, tip, 5
+        self.load, self.memory, self.interval = load, memory, 5
         # each read: the load and the memory, as (whole machine %, this app %), either None if not known
         self.reads: deque = deque(maxlen=_HISTORY)
         self.load_note, self.memory_note = ("", "—"), ("", "—")  # (this app, whole machine), as said over the chart
         self._count = 0
+        self._saying = False  # the tooltip on screen is this chart's
         self.setMinimumSize(80, 70)
         self.setMouseTracking(True)
 
@@ -443,22 +444,39 @@ class UsageChart(QWidget):
         if memory:
             draw(w - width(memory) if load else 0, memory, False)
 
-    def mouseMoveEvent(self, event):
-        if event.position().y() < self._TOP and self.tip:
-            QToolTip.showText(event.globalPosition().toPoint(), self.tip, self)
-            return
-        index = int(event.position().x() / max(1.0, self.width()) * _HISTORY) - (_HISTORY - len(self.reads))
+    def _values(self, x: float) -> str:
+        """What the chart says at `x`: the read drawn there, "" where there is none yet."""
+        index = int(x / max(1.0, self.width()) * _HISTORY) - (_HISTORY - len(self.reads))
         if not 0 <= index < len(self.reads):
-            QToolTip.hideText()
-            return
+            return ""
         lines = [f"{name}: {whole:.0f}%" + ("" if own is None else f" · this app {own:.0f}%")
                  for name, (whole, own) in zip((self.load, self.memory), self.reads[index]) if name and whole is not None]
         ago = (len(self.reads) - 1 - index) * self.interval
-        QToolTip.showText(event.globalPosition().toPoint(), "\n".join([*lines, f"{ago}s ago" if ago else "now"]), self)
+        return "\n".join([*lines, f"{ago}s ago" if ago else "now"])
+
+    def mouseMoveEvent(self, event):
+        inside = event.position().y() >= self._TOP
+        if inside:
+            QToolTip.showText(event.globalPosition().toPoint(), self._values(event.position().x()), self)
+        elif self._saying:
+            QToolTip.hideText()
+        self._saying = inside
+
+    def event(self, event):
+        # The pointer at rest: Qt asks for a tooltip. Unanswered, the card's (its hardware) would
+        # replace the values; over the labels that is the one wanted.
+        if event.type() == QEvent.Type.ToolTip and event.pos().y() >= self._TOP:
+            QToolTip.showText(event.globalPos(), self._values(event.pos().x()), self)
+            return True
+        return super().event(event)
 
 
 class _Relay(QObject):
     sampled = Signal(str, object)  # host name, Sample
+
+
+_LEGEND = ("<b>Charts</b> bars: CPU and GPU use; line: memory (RAM, VRAM).<br>Gray: the whole machine. In color: this "
+           "app, with its workers and the programs they run (only on this computer).")
 
 
 class _HostCard(QFrame):
@@ -534,16 +552,11 @@ class _HostCard(QFrame):
             self.toggle.toggled.connect(lambda on: self.pages.setCurrentIndex(int(on)))
             head.addWidget(self.toggle)
         else:
-            whole = ("<br>Gray: the whole machine, every program on it.<br>In color: this app, with its workers and the "
-                     "programs they run (on this computer; another machine does not say it).")
-            cpu, ram = "<b>Bars</b>: CPU use", "<b>Line</b>: memory (RAM) in use"
-            gpu, vram = "<b>Bars</b>: GPU use, the mean over the cards", "<b>Line</b>: memory of the cards (VRAM) in use"
             if charts != "separate":
-                self.charts = [UsageChart("CPU", "RAM", page, tip=f"{cpu}<br>{ram}{whole}"),
-                               UsageChart("GPU", "VRAM", page, tip=f"{gpu}<br>{vram}{whole}")]
+                self.charts = [UsageChart("CPU", "RAM", page), UsageChart("GPU", "VRAM", page)]
             else:
-                self.charts = [UsageChart("CPU", "", page, tip=cpu + whole), UsageChart("", "RAM", page, tip=ram + whole),
-                               UsageChart("GPU", "", page, tip=gpu + whole), UsageChart("", "VRAM", page, tip=vram + whole)]
+                self.charts = [UsageChart("CPU", "", page), UsageChart("", "RAM", page),
+                               UsageChart("GPU", "", page), UsageChart("", "VRAM", page)]
             for chart in self.charts:
                 chart.interval = interval or 0
                 row.addWidget(chart, 1)
@@ -572,10 +585,10 @@ class _HostCard(QFrame):
         self.about.setText(" · ".join(said))
 
     def _tip(self, sample: Sample | None) -> None:
-        """The hover of the card: where it is, then what it has (a queue: its nodes)."""
+        """The hover of the card: where it is, what it has (a queue: its nodes), how to read its charts."""
         lines = [html.escape(self._where)]
         if sample is not None:
-            lines += [queue_summary(sample.nodes)] if self.queue else hardware_lines(sample)
+            lines += [queue_summary(sample.nodes)] if self.queue else [*hardware_lines(sample), _LEGEND]
         self.setToolTip("<br>".join(lines + ["<i>Click: only its jobs</i>"]))
 
     def set_jobs(self, active: int, cpus: int, asked: dict | None = None) -> None:

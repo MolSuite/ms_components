@@ -803,6 +803,29 @@ def test_a_bar_keeps_its_reads_as_the_chart_moves():
     assert [bar[1:] for bar in chart._bars(4)][1:-1] == before[1:-1]
 
 
+def test_the_pointer_at_rest_on_a_chart_keeps_its_values_and_on_its_labels_says_the_hardware():
+    app = QApplication.instance() or QApplication([])
+    from PySide6.QtWidgets import QToolTip
+    from ms_components.ms_monitor.resources import Sample, _HostCard
+
+    card = _HostCard("local", "", "local", [], 5)
+    card.apply(Sample(cpu=9.0, own_cpu=4.0, mem_used_gb=9.0, mem_total_gb=45.0,
+                      hardware={"cpu": "Ryzen 7", "threads": 16, "gpus": []}))
+    card.show()
+    app.processEvents()
+    chart = card.charts[0]
+
+    def rest(x, y):
+        QToolTip.hideText()
+        app.sendEvent(chart, QHelpEvent(QEvent.Type.ToolTip, QPoint(x, y), chart.mapToGlobal(QPoint(x, y))))
+        return QToolTip.text()
+
+    assert rest(chart.width() - 1, chart.height() - 5) == "CPU: 9% · this app 4%\nRAM: 20%\nnow"
+    assert "Ryzen 7" not in rest(2, chart.height() - 5)  # no read there yet: nothing, not the hardware
+    assert "Ryzen 7" in rest(5, 5) and "<b>Charts</b>" in card.toolTip()
+    card.close()
+
+
 def test_the_gpu_part_of_this_app_is_read_by_the_name_of_the_column():
     from ms_components.ms_monitor.resources import parse_pmon
 
