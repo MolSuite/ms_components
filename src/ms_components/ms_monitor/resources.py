@@ -18,7 +18,6 @@ import shutil
 import subprocess
 import threading
 import time
-import urllib.request
 from collections import Counter, deque
 from dataclasses import dataclass, field
 
@@ -283,8 +282,10 @@ class _Reader:
             if self._metrics is not None:
                 self._url = self._url or self._metrics()
                 if self._url:
+                    from ms_flow.engine import read_metrics
+
                     try:
-                        return parse_metrics(urllib.request.urlopen(self._url, timeout=10).read().decode())
+                        return parse_metrics(read_metrics(self._url))
                     except OSError:
                         self._url = None  # the node left, or its Ray ended: asked again, ssh meanwhile
             from ms_env import Host
