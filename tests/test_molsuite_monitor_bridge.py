@@ -79,8 +79,11 @@ def test_a_job_is_followed_to_its_end_and_read_back_from_the_journal(ms, tmp_pat
     # its tasks in flight and chunk states are read only while it is the selected job
     assert (state.tasks, state.chunk_states, state.chunk_groups, state.executor) == ([], None, None, "thread")
     bridge.select_job(state.job_id)
-    selected = bridge.refresh_now().jobs[0]
-    assert selected.tasks and {task.input for task in selected.tasks} <= {"0", "1", "2", "3"}
+    end = time.monotonic() + 10
+    while not (selected := bridge.refresh_now().jobs[0]).tasks:  # the row can show before a task starts
+        assert time.monotonic() < end, "no task ever started"
+        time.sleep(0.01)
+    assert {task.input for task in selected.tasks} <= {"0", "1", "2", "3"}
     assert all((task.chunks, task.attempt, task.progress, task.host) == (1, 1, None, None)  # threads do not say
                for task in selected.tasks)
     assert len(selected.chunk_states) == 4 and set(selected.chunk_states) <= {0, 1}  # pending or running
