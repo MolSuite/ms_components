@@ -392,12 +392,15 @@ def test_molsuite_settings_panel_updates_global_settings(tmp_path, monkeypatch):
         panel.general_log_level_combo.setCurrentText("DEBUG")
         panel.executor_log_level_combo.setCurrentText("ERROR")
         panel.cpus_spin.setValue(3)
+        assert panel.zstd_level_spin.value() == 1
+        panel.zstd_level_spin.setValue(7)
         panel.save_settings()
 
         assert manager.settings.general.poll_interval == 1.75
         assert manager.settings.general.log_level == "DEBUG"
         assert manager.settings.logging.executor_level == "ERROR"
         assert manager.settings.hosts["local"].cpus == 3
+        assert SettingsManager().settings.general.zstd_level == 7  # as the next start reads it
     finally:
         panel.deleteLater()
 
