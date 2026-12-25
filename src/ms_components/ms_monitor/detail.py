@@ -390,11 +390,15 @@ def _muted(text: str = "", px: float = 11.5) -> QLabel:
 
 class _Kpi(QFrame):
     """A card: a title (and something at its right), a big value (and something at its right),
-    a line under it. A bar of the accent color runs down its left edge."""
+    a line under it. A bar of the accent color runs down its left edge.
 
-    def __init__(self, title: str, parent=None):
+    `widest` are the longest (value, unit, line) it is made for: it keeps their room, so the cards
+    do not move as the numbers grow. `field` is the value whose width the unit starts after."""
+
+    def __init__(self, title: str, parent=None, *, widest: tuple[tuple[str, str, str], ...] = (), field: str = ""):
         super().__init__(parent)
         self.accent: str | None = None
+        self._widest, self._field = widest, field
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(15, 8, 13, 8)
         self.grid.setHorizontalSpacing(8)
@@ -407,7 +411,7 @@ class _Kpi(QFrame):
         self.value = QLabel("—", self)
         self.unit = _muted("", 12.5)
         self.sub = _muted()
-        value_row = QHBoxLayout()
+        value_row = self._value_row = QHBoxLayout()
         value_row.setSpacing(5)
         value_row.addWidget(self.value, 0, Qt.AlignBaseline)
         value_row.addWidget(self.unit, 0, Qt.AlignBaseline)
@@ -423,9 +427,21 @@ class _Kpi(QFrame):
         self.value.setStyleSheet(f"font-size:22px; font-weight:600;{f' color:{color};' if color else ''}")
         self.unit.setText(unit)
         self.sub.setText(sub)
+        self._keep_room()
         if accent != self.accent:
             self.accent = accent
             self.update()
+
+    def _keep_room(self) -> None:
+        """Measured each time: the font is the theme's, and it can change."""
+        if not self._widest:
+            return
+        for label in (self.value, self.unit, self.sub):
+            label.ensurePolished()
+        value, unit, sub = (label.fontMetrics().horizontalAdvance for label in (self.value, self.unit, self.sub))
+        self.value.setMinimumWidth(value(self._field) + 2 if self._field else 0)  # a label rounds its text up
+        self.grid.setColumnMinimumWidth(0, max(
+            max(value(v) + 2 + (self._value_row.spacing() + unit(u) if u else 0), sub(line)) for v, u, line in self._widest))
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -527,7 +543,7 @@ class JobDetail(QWidget):
 
         kpis = QHBoxLayout()
         kpis.setSpacing(10)
-        self._left = _Kpi("ETA", self)
+        self._left = _Kpi("ETA", self, widest=(("23h 59m", "", "≈ 23:59 · 5-min rate"),))
         self._progress = _Kpi("Progress", self)
         self._pct = QLabel(self._progress)
         self._progress.grid.addWidget(self._pct, 0, 1, Qt.AlignRight)
@@ -548,11 +564,13 @@ class JobDetail(QWidget):
         self._progress.grid.addLayout(legend, 1, 1, 2, 1, Qt.AlignRight | Qt.AlignVCenter)
         self._bar = _StackBar(self._progress)
         self._progress.grid.addWidget(self._bar, 3, 0, 1, 2)
-        self._speed = _Kpi("Throughput", self)
+        # Per minute it stays under 60 (`format_speed`), so only per second gets the long numbers.
+        self._speed = _Kpi("Throughput", self, field="999.9",
+                           widest=(("999.9", "chunks/min", ""), ("9,999.9", "chunks/s", "")))
         self._trend = _Trend(self._speed)
         self._speed.grid.addWidget(self._trend, 0, 1, 2, 1, Qt.AlignRight | Qt.AlignTop)
         self._failed = _Kpi("Failures", self)
-        for kpi, stretch in ((self._progress, 27), (self._left, 9), (self._speed, 12), (self._failed, 9)):
+        for kpi, stretch in ((self._progress, 30), (self._left, 9), (self._speed, 12), (self._failed, 9)):
             kpi.setFixedHeight(80)
             kpis.addWidget(kpi, stretch)
         box.addLayout(kpis)

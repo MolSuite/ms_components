@@ -245,6 +245,23 @@ def test_the_throughput_card_leads_with_chunks_and_says_the_items_under_them():
     assert detail._speed.unit.text() == "chunks/s" and "executing" in detail._speed.sub.text()
 
 
+def test_the_cards_stay_in_place_as_the_speed_and_the_eta_grow():
+    app = QApplication.instance() or QApplication([])
+    detail = JobDetail()
+    detail.resize(1100, 500)
+    detail.show()
+    places, units = set(), set()
+    for speed in (0.0, 0.9 / 60, 9.9 / 60, 14 / 60, 59.9 / 60, 1.0, 12.3, 999.9, 9999.9):
+        detail.set_job(_job(chunks_total=15_057, chunks_done=67, chunks_failed=0, throughput_eps=speed))
+        app.processEvents()
+        places.add(tuple((card.x(), card.width()) for card in (detail._progress, detail._left, detail._speed, detail._failed))
+                   + (detail._trend.x(),))
+        if 0 < speed < 1000:
+            units.add(detail._speed.unit.x())
+    detail.close()
+    assert len(places) == 1 and len(units) == 1
+
+
 @pytest.mark.parametrize(("seconds", "expected"), [(5, "0:05"), (65, "1:05"), (3600, "1:00:00"), (90061, "25:01:01")])
 def test_job_detail_shows_elapsed_seconds_in_summary_and_header(seconds, expected):
     QApplication.instance() or QApplication([])
