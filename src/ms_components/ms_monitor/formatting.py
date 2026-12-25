@@ -3,6 +3,11 @@ from __future__ import annotations
 from datetime import datetime
 
 
+def plural(n: int, word: str) -> str:
+    """`1 job`, `2 jobs`: English words that take an `s`."""
+    return f"{n:,} {word}{'s' * (n != 1)}"
+
+
 def format_speed(eps: float) -> str:
     """Chunks per second, or per minute below one a second."""
     eps = max(0.0, eps)
@@ -20,6 +25,12 @@ def format_duration(seconds: float) -> str:
     if seconds < 86400:
         return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
     return f"{seconds // 86400}d {seconds % 86400 // 3600}h"
+
+
+def format_elapsed(seconds: float) -> str:
+    hours, remainder = divmod(int(max(0.0, seconds)), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
 
 def format_relative_time(value: datetime | None, *, now: datetime | None = None) -> str:

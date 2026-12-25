@@ -48,7 +48,7 @@ from typing import Any, Optional
 
 from PySide6.QtCore import (
     QEvent, QItemSelectionModel, QObject, QRunnable, QSize,
-    QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal,
+    QSignalBlocker, QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal,
 )
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
@@ -71,6 +71,15 @@ from .table_interaction import TableInteraction
 _TOOLBAR_ICONS = Path(__file__).parent / "icons"
 
 
+def _object_id(obj) -> int | None:
+    """The positive integer id of a row object, or None."""
+    try:
+        value = int(getattr(obj, "id", None))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 class _Delivery(QObject):
     """Carries a worker's result back to the GUI thread (queued signal)."""
     done = Signal(object, object)
@@ -86,7 +95,10 @@ class _Query(QRunnable):
             result = self._fn()
         except Exception as exc:  # re-raised on the GUI thread, like a synchronous query
             result = exc
-        self._delivery.done.emit(self._finish, result)
+        try:
+            self._delivery.done.emit(self._finish, result)
+        except RuntimeError:  # the table was closed while this ran: nobody waits for the answer
+            pass
 
 
 class _RowNumberHeader(QHeaderView):
@@ -240,6 +252,7 @@ class SmartTableView(QWidget):
         # Bumped whenever the query changes: a worker's result from an older one is dropped.
         self._generation = 0
         self._jumps_in_flight = 0
+        self._fill_counting = None  # generation whose ensure_viewport_filled COUNT is in flight
         self._delivery = _Delivery(self)
         self._delivery.done.connect(lambda finish, result: finish(result))
         self._active_popup: QWidget | None = None
@@ -249,6 +262,10 @@ class SmartTableView(QWidget):
         self._syncing_virtual_bar = False
         self._syncing_virtual_selection = False
         self._virtual_selected_rows: set[int] = set()
+        # The marked rows, id -> object: the selection of the loaded rows plus what Ctrl/Shift
+        # kept from rows that scrolled out of the window (they are evicted, the marks are not).
+        self._marked: dict[int, Any] = {}
+        self._watching_marks = False
         self._virtual_current_row: int | None = None
         self._virtual_anchor_row: int | None = None  # global start of Shift ranges
         self._virtual_current_col: int = 0
@@ -425,9 +442,12 @@ class SmartTableView(QWidget):
         hi = min(max(a, b), self._model.window_end - 1)
         return set(range(lo, hi + 1))
 
-    def _set_virtual_selection(self, rows: set[int], current: int | None, *, notify: bool = True) -> None:
+    def _set_virtual_selection(
+        self, rows: set[int], current: int | None, *, notify: bool = True, keep_marked: bool = False,
+    ) -> None:
         self._virtual_selected_rows = rows
         self._virtual_current_row = current
+        self._sync_marked(keep_marked)
         self._apply_virtual_selection()
         objs = self.get_selected_objects()
         self._selected_count = len(objs)
@@ -458,7 +478,7 @@ class SmartTableView(QWidget):
         else:
             rows = {target}
             self._virtual_anchor_row = target
-        self._set_virtual_selection(rows, target, notify=notify)
+        self._set_virtual_selection(rows, target, notify=notify, keep_marked=extend)
 
     def _select_virtual_all(self) -> None:
         self._set_virtual_selection(set(self._model.loaded_rows), self._virtual_current_row)
@@ -512,18 +532,30 @@ class SmartTableView(QWidget):
         Returns True when the viewport is full (or there is nothing else to fetch):
         the host then switches to "counters only" mode. False = still waiting, call
         again.
+
+        The COUNT runs off the GUI thread (behind a busy engine it can take seconds):
+        the reload happens when it lands, so a tick answers False (True when forced).
         """
-        loaded = self._model.loaded_count
-        capacity = self._viewport_row_capacity()
-        if loaded >= capacity:
+        if self._model.loaded_count >= self._viewport_row_capacity():
             return True
-        total = self._builder.count()
-        if not force and total < capacity:
-            return False  # not enough molecules yet to fill the view
-        if total <= loaded:
-            return force
-        self.refresh()
-        return force or self._model.loaded_count >= capacity
+        if self._fill_counting != self._generation:  # one COUNT in flight per query
+            self._fill_counting = self._generation
+
+            def count():
+                try:
+                    return self._builder.count()
+                except Exception:
+                    return None  # the next tick asks again
+
+            def landed(total) -> None:
+                self._fill_counting = None
+                if total is None or total <= self._model.loaded_count:
+                    return
+                if force or total >= self._viewport_row_capacity():
+                    self.refresh()
+
+            self._run_async(count, landed)
+        return force
 
     def refresh_preserving_view(self) -> None:
         vertical_scroll = self._table.verticalScrollBar().value()
@@ -557,10 +589,13 @@ class SmartTableView(QWidget):
                 self._table.verticalScrollBar().setValue(vertical_scroll)
                 self._table.horizontalScrollBar().setValue(horizontal_scroll)
 
-            if cursor is not False:  # the page's own cursor: a keyset seek, cheap enough here
-                show(self._builder.fetch_window_after(cursor))
-            else:
-                self._jump(lambda: self._builder.fetch_window_at(page_index), show)
+            # Off the GUI thread even with the page's own cursor: a fresh read may have to open the
+            # source's index first. The rows on screen stay, so no overlay hides them: only their
+            # values change (a running job's counts). An empty table still says it is loading.
+            builder = self._builder
+            self._run_async(lambda: builder.fetch_window_after(cursor) if cursor is not False
+                            else builder.fetch_window_at(page_index), show, jump=True,
+                            quiet=self._model.loaded_count > 0)
             self._run_async(self._builder.count, self._apply_count)
             return
         current_page = self._builder.current_page
@@ -1085,7 +1120,15 @@ class SmartTableView(QWidget):
         self._empty_widget.setVisible(not has_data)
         self._sync_virtual_viewport()
         if self._view_model is not None:
+            if self._marked:
+                self._virtual_selected_rows |= {
+                    row for row in self._model.loaded_rows
+                    if _object_id(self._model.get_raw_object(row)) in self._marked
+                }
             self._apply_virtual_selection()
+        elif self._marked:
+            self._restore_selected_object_ids(set(self._marked))
+        self._selected_count = len(self.get_selected_objects())
         self._update_result_count_label(total)
         self.data_refreshed.emit(total)
         # Place persistent widgets in the new cells
@@ -1099,6 +1142,14 @@ class SmartTableView(QWidget):
 
     def _on_row_clicked(self, index):
         raw = index.data(RAW_OBJECT_ROLE)
+        if len(self._marked) > 1 and not self._extends_selection(QApplication.keyboardModifiers()):
+            # Qt may leave its selection unchanged when the clicked row was the only visible mark.
+            if self._view_model is not None:
+                row = self._to_global_row(index.row())
+                self._set_virtual_selection({row}, row)
+            else:
+                self._clear_marks()
+                self._notify_selection()
         if raw is not None:
             self.row_clicked.emit(raw)
 
@@ -1128,7 +1179,9 @@ class SmartTableView(QWidget):
             ):
                 # Qt anchors Shift ranges on a local row that may have scrolled to another
                 # molecule since; rebuild the range from the global anchor instead.
-                self._set_virtual_selection(self._virtual_range(self._virtual_anchor_row, cur_global), cur_global)
+                self._set_virtual_selection(
+                    self._virtual_range(self._virtual_anchor_row, cur_global), cur_global, keep_marked=True,
+                )
                 return
             if mods & Qt.KeyboardModifier.ControlModifier and selected is not None and deselected is not None:
                 for idx in deselected.indexes():
@@ -1144,10 +1197,28 @@ class SmartTableView(QWidget):
                 }
             self._virtual_current_row = cur_global
             self._virtual_anchor_row = cur_global
+        self._sync_marked(self._extends_selection(QApplication.keyboardModifiers()))
+        self._notify_selection()
+
+    @staticmethod
+    def _extends_selection(modifiers) -> bool:
+        return bool(modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
+
+    def _notify_selection(self) -> None:
         objs = self.get_selected_objects()
         self._selected_count = len(objs)
         self._update_result_count_label(self._model.total_items)
         self.selection_changed.emit(objs)
+
+    def _clear_marked_selection(self) -> None:
+        if self._view_model is not None:
+            self._virtual_anchor_row = None
+            self._set_virtual_selection(set(), None)
+        else:
+            self._clear_marks()
+            with QSignalBlocker(self._table.selectionModel()):
+                self._table.clearSelection()
+            self._notify_selection()
 
 
     def _visible_infinite_rows(self, first: int) -> tuple[int, int]:
@@ -1375,7 +1446,19 @@ class SmartTableView(QWidget):
     def eventFilter(self, watched, event):
         if watched is self._overflow_btn and event.type() == QEvent.Type.Enter:
             QTimer.singleShot(0, self._show_overflow_menu)
-        return super().eventFilter(watched, event)
+        elif (self._marked and isinstance(watched, QWidget)
+              and event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.LeftButton):
+            outside = watched.window() is self.window() and watched is not self and not self.isAncestorOf(watched)
+            blank = (watched is self._table.viewport()
+                     and not self._table.indexAt(event.position().toPoint()).isValid())
+            if outside or blank:
+                self._clear_marked_selection()
+        return False
+
+    def hideEvent(self, event):
+        if self._marked:
+            self._clear_marked_selection()
+        super().hideEvent(event)
 
     def _show_overflow_menu(self) -> None:
         button = self._overflow_btn
@@ -1565,39 +1648,50 @@ class SmartTableView(QWidget):
         """Reload data from the DB with the current filter/sort/page state."""
         if self._is_infinite_mode():
             self._virtual_selected_rows.clear()
+            self._clear_marks()
             self._virtual_current_row = self._virtual_anchor_row = None
             self._builder.set_page(1)
             self._new_generation()
-            # The first page stays on this thread (hosts select it right after refresh());
-            # it is a keyset seek. The COUNT is what costs at millions of rows.
-            rows, has_more = self._builder.fetch_window_after(None)
-            self._infinite_pages = {0: rows}
-            self._infinite_page_cursors = {0: None}
-            if rows:
-                self._infinite_page_cursors[1] = self._builder.cursor_of(rows[-1])
-            self._infinite_frontier_page = 0
-            self._infinite_loaded_end = len(rows)
-            self._infinite_has_more = has_more
-            self._infinite_total_hint = len(rows) + int(has_more)
-            self._infinite_total_exact = not has_more
-            self._model.load_data(
-                rows,
-                self._infinite_total_hint,
-                1,
-                window_start=0,
-                total_is_exact=self._infinite_total_exact,
-            )
-            # New rows from the top: a scrollbar left deep down would jump to a page of a
-            # query that no longer exists.
-            self._table.verticalScrollBar().setValue(0)
-            if has_more:
-                self._run_async(self._builder.count, self._apply_count)
+            builder = self._builder
+
+            def show(result) -> None:
+                rows, has_more = result
+                self._infinite_pages = {0: rows}
+                self._infinite_page_cursors = {0: None}
+                if rows:
+                    self._infinite_page_cursors[1] = builder.cursor_of(rows[-1])
+                self._infinite_frontier_page = 0
+                self._infinite_loaded_end = len(rows)
+                self._infinite_has_more = has_more
+                self._infinite_total_hint = len(rows) + int(has_more)
+                self._infinite_total_exact = not has_more
+                self._model.load_data(
+                    rows,
+                    self._infinite_total_hint,
+                    1,
+                    window_start=0,
+                    total_is_exact=self._infinite_total_exact,
+                )
+                # New rows from the top: a scrollbar left deep down would jump to a page of a
+                # query that no longer exists.
+                self._table.verticalScrollBar().setValue(0)
+                if has_more:
+                    self._run_async(builder.count, self._apply_count)
+
+            # Off the GUI thread: the first read of a new query may open its index (a filter over
+            # millions). Hosts that act on the rows listen to `data_refreshed`.
+            self._jump(lambda: builder.fetch_window_after(None), show)
             return
         if reset_page:
+            self._clear_marks()
             self._builder.set_page(1)
 
         rows, total = self._builder.fetch()
-        self._model.load_data(rows, total, self._builder.current_page)
+        if self._marked:
+            with QSignalBlocker(self._table.selectionModel()):
+                self._model.load_data(rows, total, self._builder.current_page)
+        else:
+            self._model.load_data(rows, total, self._builder.current_page)
 
     def _fetch_loaded_window(self) -> tuple[list[dict], int, int]:
         current_page = self._builder.current_page
@@ -1605,16 +1699,47 @@ class SmartTableView(QWidget):
         return rows, total, current_page
 
     def _selected_object_ids(self) -> set[int]:
-        ids: set[int] = set()
-        for obj in self.get_selected_objects():
-            value = getattr(obj, "id", None)
-            try:
-                numeric = int(value)
-            except (TypeError, ValueError):
+        return {key for obj in self.get_selected_objects() if (key := _object_id(obj)) is not None}
+
+    # ponytail: marks hold their objects; 10k of them is a hand-made selection. Keep ids only (and
+    # let hosts load the objects) if marking ever goes past that.
+    MARKED_LIMIT = 10_000
+
+    def _clear_marks(self) -> None:
+        self._marked.clear()
+        if self._watching_marks:
+            QApplication.instance().removeEventFilter(self)
+            self._watching_marks = False
+
+    def _sync_marked(self, keep_others: bool) -> None:
+        """Make the marks follow the selection of the loaded rows; with `keep_others` (Ctrl, Shift)
+        the rows marked out of the window stay marked, otherwise the marks are only these."""
+        virtual = self._view_model is not None
+        if self._table.selectionMode() != QAbstractItemView.ExtendedSelection:
+            self._clear_marks()
+            return
+        if not keep_others:
+            self._clear_marks()
+            if not virtual:
+                return
+        selected = (self._virtual_selected_rows if virtual else
+                    {idx.row() for idx in self._table.selectionModel().selectedRows()})
+        for row in self._model.loaded_rows:
+            raw = self._model.get_raw_object(row)
+            key = _object_id(raw)
+            if key is None:
                 continue
-            if numeric > 0:
-                ids.add(numeric)
-        return ids
+            if row in selected:
+                self._marked[key] = raw
+            else:
+                self._marked.pop(key, None)
+        if not self._marked or (not virtual and len(self._marked) == 1):
+            self._clear_marks()
+        elif len(self._marked) > 1 and not self._watching_marks:
+            QApplication.instance().installEventFilter(self)
+            self._watching_marks = True
+        while len(self._marked) > self.MARKED_LIMIT:  # the oldest marks go first
+            self._marked.pop(next(iter(self._marked)))
 
     def _restore_selected_object_ids(self, selected_ids: set[int]) -> None:
         if not selected_ids:
@@ -1664,15 +1789,16 @@ class SmartTableView(QWidget):
     def _load_infinite_page(self, page_index: int) -> None:
         if page_index < 0 or self._loading_more or page_index in self._infinite_pages:
             return
+        builder = self._builder
         if page_index in self._infinite_page_cursors:
-            # Keyset from a known cursor: an index seek, stays on this thread.
-            self._store_infinite_page(
-                page_index, self._builder.fetch_window_after(self._infinite_page_cursors[page_index]))
+            cursor = self._infinite_page_cursors[page_index]
+            self._run_async(lambda: builder.fetch_window_after(cursor),
+                            lambda result: self._store_infinite_page(page_index, result), jump=True, quiet=True)
             return
         # A scrollbar jump: walk from the nearest known cursor before it, on a worker.
         anchor_page = max((page for page in self._infinite_page_cursors if page < page_index), default=0)
         anchor = self._infinite_page_cursors.get(anchor_page)
-        self._jump(lambda: self._builder.fetch_window_at(page_index, anchor, anchor_page),
+        self._jump(lambda: builder.fetch_window_at(page_index, anchor, anchor_page),
                    lambda result: self._store_infinite_page(page_index, result))
 
     def _store_infinite_page(self, page_index: int, result: tuple[list[dict], bool]) -> None:
@@ -1700,8 +1826,9 @@ class SmartTableView(QWidget):
         self._jumps_in_flight = 0
         self._loading_overlay.hide()
 
-    def _run_async(self, fn, done, *, jump: bool = False) -> None:
-        """`fn()` on the thread pool, `done(result)` back here unless the query changed."""
+    def _run_async(self, fn, done, *, jump: bool = False, quiet: bool = False) -> None:
+        """`fn()` on the thread pool, `done(result)` back here unless the query changed. A `quiet`
+        jump holds the scrollbar like any jump but shows no overlay."""
         generation = self._generation
 
         def finish(result) -> None:
@@ -1710,7 +1837,8 @@ class SmartTableView(QWidget):
             if jump:
                 self._jumps_in_flight -= 1
                 self._loading_more = self._jumps_in_flight > 0
-                self._loading_overlay.setVisible(self._loading_more)
+                if not quiet or not self._loading_more:
+                    self._loading_overlay.setVisible(self._loading_more)
             if isinstance(result, Exception):
                 raise result
             done(result)
@@ -1718,8 +1846,9 @@ class SmartTableView(QWidget):
         if jump:
             self._jumps_in_flight += 1
             self._loading_more = True
-            self._loading_overlay.setGeometry(self._table.viewport().rect())
-            self._loading_overlay.show()
+            if not quiet:
+                self._loading_overlay.setGeometry(self._table.viewport().rect())
+                self._loading_overlay.show()
         QThreadPool.globalInstance().start(_Query(fn, finish, self._delivery))
 
     def _jump(self, fn, done) -> None:
@@ -1781,13 +1910,15 @@ class SmartTableView(QWidget):
         self._table.viewport().update()
 
     def get_selected_objects(self) -> list[Any]:
-        """Return the selected SQLModel objects in table order (loaded rows only)."""
+        """The selected rows in table order, followed by marks outside the loaded page."""
         if self._view_model is not None:
-            raws = (self._model.get_raw_object(row) for row in sorted(self._virtual_selected_rows))
+            loaded = [raw for raw in (self._model.get_raw_object(row) for row in sorted(self._virtual_selected_rows))
+                      if raw is not None]
         else:
             indexes = sorted(self._table.selectionModel().selectedRows(), key=lambda idx: idx.row())
-            raws = (idx.data(RAW_OBJECT_ROLE) for idx in indexes)
-        return [raw for raw in raws if raw is not None]
+            loaded = [raw for idx in indexes if (raw := idx.data(RAW_OBJECT_ROLE)) is not None]
+        shown = {_object_id(raw) for raw in loaded}
+        return loaded + [raw for key, raw in self._marked.items() if key not in shown]
 
     def current_object(self) -> Optional[Any]:
         """The object of the current row (last clicked or moved to), even scrolled out of view."""

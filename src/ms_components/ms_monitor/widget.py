@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from ms_components.ms_monitor.detail import JobDetail
-from ms_components.ms_monitor.formatting import format_relative_time
+from ms_components.ms_monitor.formatting import format_relative_time, plural
 from ms_components.ms_monitor.jobs import JobList
 from ms_components.ms_monitor.models import ProjectMonitorState
 from ms_components.ms_monitor.palette import P
@@ -76,7 +76,6 @@ class MolSuiteMonitorWidget(QWidget):
         self._status_filter = QComboBox(self)
         self._status_filter.addItem("All statuses", "all")
         self._refresh_button = QPushButton("Resync", self)
-        self._refresh_button.setObjectName("primary")
         self._cancel_button = QPushButton("Cancel", self)
         self._cancel_button.setObjectName("danger")
         self._cancel_button.setToolTip("Cancel the selected job")
@@ -155,7 +154,6 @@ class MolSuiteMonitorWidget(QWidget):
         qss = f"""
             QFrame#panel {{ background: palette(base); border: 1px solid palette(mid); border-radius: 8px; }}
             QSplitter::handle {{ background: transparent; }}
-            QPushButton#primary {{ color: palette(highlight); border: 1px solid palette(highlight); border-radius: 6px; padding: 0 12px; }}
             QPushButton#danger {{ color: {P["error"]}; }}
             QPushButton#danger:disabled {{ color: palette(placeholder-text); }}
             QPushButton#xchip {{ color: palette(placeholder-text); background: transparent; border: 1px solid palette(mid);
@@ -213,6 +211,10 @@ class MolSuiteMonitorWidget(QWidget):
         self._jobs_view.select_job(job_id)
         self._jobs_view.scrollToItem(self._jobs_view.currentItem())
 
+    def set_charts(self, charts: str) -> None:
+        """The layout of the machines' charts: see `MonitorConfig.charts`."""
+        self._hosts.set_charts(charts)
+
     def attach_bridge(self, bridge) -> None:
         if self._bridge is bridge:
             return
@@ -267,7 +269,7 @@ class MolSuiteMonitorWidget(QWidget):
 
         self._title_label.setText(snapshot.project_name or snapshot.project_id or "Active project")
         by_status = Counter(job.status.replace("_", " ") for job in snapshot.jobs)
-        said = f"{len(snapshot.jobs)} jobs" + (": " + " · ".join(f"{n} {s}" for s, n in by_status.most_common()) if by_status else "")
+        said = plural(len(snapshot.jobs), "job") + (": " + " · ".join(f"{n} {s}" for s, n in by_status.most_common()) if by_status else "")
         executors = sorted({job.executor for job in snapshot.jobs if job.executor and not job.is_terminal})
         path = f"{snapshot.project_path} · " if snapshot.project_path else ""
         self._summary_label.setText(path + said + (f" · on {', '.join(executors)}" if executors else ""))
@@ -316,18 +318,37 @@ class MolSuiteMonitorWidget(QWidget):
     def _selected_job_id(self) -> str | None:
         return self._jobs_view.selected_job_id()
 
-    def _cancel_selected_job(self) -> None:
+    def _cancel_selected_job(self, keep_dependents: bool = False) -> None:
         if self._bridge is None:
             return
         job_id = self._selected_job_id()
         if not job_id:
             return
-        if self._bridge.cancel_job(job_id):
+        if self._bridge.cancel_job(job_id, keep_dependents=keep_dependents):
             self._bridge.request_refresh()
+
+    def _waiters(self, job) -> list:
+        """The unfinished jobs that wait for `job`."""
+        return [other for other in getattr(self._snapshot, "jobs", ()) or ()
+                if job.job_id in other.after and other.job_id != job.job_id and not other.is_terminal]
+
+    def _set_cancel_menu(self, job) -> None:
+        """With jobs waiting for it, Cancel asks whether they fail with it or go on without it."""
+        waiters = self._waiters(job) if job is not None and not job.is_terminal and not job.canceling else []
+        if not waiters:
+            self._cancel_button.setMenu(None)
+            return
+        menu = QMenu(self._cancel_button)
+        them = waiters[0].title or waiters[0].name if len(waiters) == 1 else f"the {len(waiters)} jobs"
+        menu.addAction(f"Cancel it and {them} waiting for it", self._cancel_selected_job)
+        menu.addAction(f"Cancel only this job: {them} go on with what it did",
+                       lambda: self._cancel_selected_job(keep_dependents=True))
+        self._cancel_button.setMenu(menu)
 
     def _set_job_actions(self, job) -> None:
         stopped = job is not None and job.status in ("canceled", "interrupted")
         self._cancel_button.setEnabled(job is not None and not job.is_terminal)
+        self._set_cancel_menu(job)
         forcing = job is not None and job.canceling and not job.is_terminal
         self._cancel_button.setText("Cancel now" if forcing else "Cancel")
         self._cancel_button.setToolTip("Stop waiting for its other machine: what is still there is left as it is"

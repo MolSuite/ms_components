@@ -181,8 +181,10 @@ class MolSuiteMonitorPoller(QObject):
         job.title = self._titles[job.job_id]
 
     def _apply_measure(self, job: JobMonitorState, now: float) -> None:
-        """What the application counts in `job`, from `measure(job_id)`: `{"done", "total", "unit"}`
-        or None. A job that ended is asked once more and then kept."""
+        """Read `done`, `total`, `unit` and optional `estimate_from_items` from `measure(job_id)`.
+
+        A job that ended is asked once more and then kept.
+        """
         if self._measure is None:
             return
         said = self._measured.get(job.job_id)
@@ -198,6 +200,7 @@ class MolSuiteMonitorPoller(QObject):
         job.items_unit = str(said["unit"])
         job.items_done = max(0, int(said.get("done") or 0))
         job.items_total = max(0, int(said.get("total") or 0))
+        job.estimate_from_items = bool(said.get("estimate_from_items"))
         end = job.finished_at.timestamp() if job.finished_at else now
         elapsed = end - job.started_at.timestamp() if job.started_at else 0.0
         job.items_eps = job.items_done / elapsed if elapsed > 0 else 0.0  # the mean; `_Speeds` gives the recent one
@@ -218,7 +221,6 @@ class MolSuiteMonitorPoller(QObject):
         for job in jobs:
             self._apply_title(job)
             self._apply_measure(job, now)
-            self._speeds.apply(job, now)
             if job.job_id == self.selected and not job.is_terminal:
                 job.tasks = [
                     TaskMonitorState(task.input, task.chunks, task.attempt, task.seconds,
@@ -227,7 +229,9 @@ class MolSuiteMonitorPoller(QObject):
                     for task in workspace.job_tasks(job.engine_id)
                 ]
                 chunks = getattr(workspace, "job_chunks", None)  # ms_flow < 0.8 keeps none
-                job.chunk_states = chunks(job.engine_id) if chunks is not None else None
+                if chunks is not None:
+                    job.set_chunk_states(chunks(job.engine_id))
+            self._speeds.apply(job, now)  # after the chunk bytes: their counters are the ones shown
         project_id = activity.get("project_id") if context is not None else None
         return ProjectMonitorState(
             project_id=project_id,

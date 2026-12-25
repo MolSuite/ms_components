@@ -96,14 +96,40 @@ def test_infinite_scroll_replaces_old_pages_and_counts_once(db, monkeypatch):
     _settle(app)  # the COUNT runs on a worker
     assert view._model.total_items == N_ROWS and view._model.total_is_exact
 
+    from threading import current_thread, main_thread
+
     monkeypatch.setattr(view._builder, "count", lambda: pytest.fail("scrolling must not COUNT"))
+    monkeypatch.setattr(view, "_schedule_infinite_autofill", lambda: None)  # only the ten manual page requests
+    fetch, threads = view._builder.fetch_window_after, []
+    monkeypatch.setattr(view._builder, "fetch_window_after", lambda cursor: threads.append(current_thread()) or fetch(cursor))
     for _ in range(10):
         view.load_next_page()
+        _settle(app)
 
+    assert len(threads) == 10 and main_thread() not in threads
     assert view._model.loaded_count == 2 * PAGE  # the window still slides
     assert view._model.window_start == 9 * PAGE
     assert view._model.total_items == N_ROWS
     assert view._infinite_loaded_end == 11 * PAGE  # the frontier, which is what the label shows
+
+
+def test_refresh_preserving_view_reads_off_the_gui_thread(db, monkeypatch):
+    """Even with the page's cursor at hand: a fresh read may first open the source's index. The
+    rows on screen stay and nothing covers them (a running job's counts refresh every tick)."""
+    import threading
+    app = QApplication.instance() or QApplication(["ms-table-window-test"])
+    view = SmartTableView(db, _config())
+    view.show()
+    _settle(app)
+    fetch, threads = view._builder.fetch_window_after, []
+    monkeypatch.setattr(view._builder, "fetch_window_after",
+                        lambda cursor: threads.append(threading.current_thread()) or fetch(cursor))
+    view.refresh_preserving_view()
+    assert not view._loading_overlay.isVisible()
+    _settle(app)
+    assert threads and threading.main_thread() not in threads
+    assert view._model.loaded_count == PAGE and not view._loading_overlay.isVisible()
+    view.close()
 
 
 @pytest.mark.parametrize("height", [820, 1820])
@@ -245,7 +271,7 @@ def test_rows_added_after_a_short_last_page_get_fetched_not_left_blank():
     view = SmartTableView(_Db(engine), _config())
     view.resize(600, 900)
     view.show()
-    app.processEvents()
+    _settle(app)
     assert view._model.loaded_count == 3
 
     for end in (11, 31):  # the job keeps going: every tick, more rows

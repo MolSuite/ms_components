@@ -1805,6 +1805,11 @@ class MolSuiteSettingsPanel(QWidget):
         self.executor_log_level_combo = QComboBox(self.runtime_card)
         self.executor_log_level_combo.addItems(["DEBUG","INFO","WARNING","ERROR","CRITICAL"])
         rf.addRow("Executor log", self.executor_log_level_combo)
+        self.zstd_level_spin = QSpinBox(self.runtime_card)
+        self.zstd_level_spin.setRange(1, 22)
+        self.zstd_level_spin.setToolTip("How hard a project's data is compressed when it is written: a higher level "
+                                        "takes more CPU for files that may be smaller. Used from the next start.")
+        rf.addRow("Compression level (zstd)", self.zstd_level_spin)
         rl.addLayout(rf)
         ll.addWidget(self.runtime_card)
         ll.addStretch(1)
@@ -1866,6 +1871,7 @@ class MolSuiteSettingsPanel(QWidget):
         self.general_log_level_combo.setCurrentText(str(s.general.log_level))
         self.app_log_level_combo.setCurrentText(str(s.logging.app_level))
         self.executor_log_level_combo.setCurrentText(str(s.logging.executor_level))
+        self.zstd_level_spin.setValue(int(s.general.zstd_level))
         lo=s.hosts["local"]
         self.cpus_spin.setValue(int(lo.cpus))
         self.gpus_spin.setValue(int(lo.gpus))
@@ -1877,6 +1883,7 @@ class MolSuiteSettingsPanel(QWidget):
             "projects_db": Path(self.projects_db_input.text().strip()).expanduser().resolve(),
             "general.poll_interval": float(self.poll_interval_spin.value()),
             "general.log_level": str(self.general_log_level_combo.currentText()),
+            "general.zstd_level": int(self.zstd_level_spin.value()),
             "logging.app_level": str(self.app_log_level_combo.currentText()),
             "logging.executor_level": str(self.executor_log_level_combo.currentText()),
             "hosts.local.cpus": int(self.cpus_spin.value()),

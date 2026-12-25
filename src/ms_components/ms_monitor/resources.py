@@ -18,14 +18,13 @@ import shutil
 import subprocess
 import threading
 import time
-import urllib.request
 from collections import Counter, deque
 from dataclasses import dataclass, field
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QStackedWidget, QToolButton,
                                QToolTip, QVBoxLayout, QWidget)
 
@@ -69,6 +68,11 @@ class Sample:
     via: str = ""  # "Ray" when its metrics said it
     nodes: list[dict] = field(default_factory=list)  # a queue's: see `ms_flow.remote.read_nodes`
     hardware: dict = field(default_factory=dict)  # `cpu` (its name), `threads`, `gpus` (a name per card)
+    # The part that is this app's (it, and every process it started: its workers, their programs).
+    # Only this machine says it; None where it is not known.
+    own_cpu: float | None = None  # percent of all CPUs
+    own_gb: float | None = None
+    own_gpus: list[tuple[float, float]] | None = None  # (util %, MiB used) of each card
 
 
 def parse_hardware(text: str) -> dict:
@@ -182,6 +186,38 @@ def _local_gpus() -> list[tuple[float, float, float]]:
     return parse(out, None)[0].gpus
 
 
+def parse_pmon(text: str, pids: set[int], cards: int) -> list[tuple[float, float]]:
+    """`(util %, MiB used)` of each card by the processes `pids`, from `nvidia-smi pmon -s um`. Its
+    columns change between drivers, so they are found by name in its header."""
+    own, columns = [[0.0, 0.0] for _ in range(cards)], []
+    for line in text.splitlines():
+        cells = line.split()
+        if line.startswith("#"):
+            columns = columns or cells[1:]  # the second header line gives the units
+            continue
+        row = dict(zip(columns, cells))
+        if not row.get("pid", "").isdigit() or int(row["pid"]) not in pids or int(row["gpu"]) >= cards:
+            continue
+        for i, name in enumerate(("sm", "fb")):
+            if row.get(name, "-").isdigit():  # "-": the driver does not say
+                own[int(row["gpu"])][i] += float(row[name])
+    return [(util, used) for util, used in own]
+
+
+def _own_gpus(pids: set[int], gpus: list[tuple[float, float, float]]) -> list[tuple[float, float]] | None:
+    if not gpus:
+        return None
+    try:
+        out = subprocess.run(["nvidia-smi", "pmon", "-c", "1", "-s", "um"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode:  # not every card or driver has it
+        return None
+    # the two reads are not of the same instant: never more than the card itself
+    return [(min(util, card[0]), min(used, card[1])) for (util, used), card in
+            zip(parse_pmon(out.stdout, pids, len(gpus)), gpus)]
+
+
 class _Reader:
     """Reads one host; keeps what the next read needs."""
 
@@ -190,6 +226,7 @@ class _Reader:
         # `nodes()`, those of the queue the host is the login node of
         self.address, self._ticks, self._psutil, self._metrics, self._url = address, None, None, metrics, None
         self._nodes, self._hardware = nodes, None
+        self._own_before: tuple[float, float] | None = None  # (when, CPU seconds of the app) at the last read
         if not address:
             try:
                 import psutil
@@ -206,6 +243,19 @@ class _Reader:
                 self._hardware = self._read_hardware()
             sample.hardware = {**(self._hardware or {}), **sample.hardware}
         return sample
+
+    def _read_own(self, sample: Sample) -> None:
+        """This app's part of what `sample` says of this machine."""
+        try:
+            pids, seconds, sample.own_gb = _own(self._psutil)
+        except self._psutil.Error:
+            return
+        now, before = time.monotonic(), self._own_before
+        self._own_before = (now, seconds)
+        if before is not None and now > before[0]:
+            used = 100.0 * (seconds - before[1]) / ((now - before[0]) * (os.cpu_count() or 1))
+            sample.own_cpu = min(max(0.0, used), sample.cpu or 0.0)  # not the same instant as the machine's read
+        sample.own_gpus = _own_gpus(pids, sample.gpus)
 
     def _read_hardware(self) -> dict:
         """Read once: a machine does not change its CPU. Nothing, if it cannot be read."""
@@ -225,13 +275,17 @@ class _Reader:
                 return from_nodes(nodes) if nodes else Sample(error="the queue lists no nodes")
             if self._psutil is not None:
                 memory = self._psutil.virtual_memory()
-                return Sample(self._psutil.cpu_percent(None), memory.percent, (memory.total - memory.available) / 1024**3,
-                              memory.total / 1024**3, _local_gpus())
+                sample = Sample(self._psutil.cpu_percent(None), memory.percent, (memory.total - memory.available) / 1024**3,
+                                memory.total / 1024**3, _local_gpus())
+                self._read_own(sample)
+                return sample
             if self._metrics is not None:
                 self._url = self._url or self._metrics()
                 if self._url:
+                    from ms_flow.engine import read_metrics
+
                     try:
-                        return parse_metrics(urllib.request.urlopen(self._url, timeout=10).read().decode())
+                        return parse_metrics(read_metrics(self._url))
                     except OSError:
                         self._url = None  # the node left, or its Ray ended: asked again, ssh meanwhile
             from ms_env import Host
@@ -244,90 +298,186 @@ class _Reader:
             return Sample(error=said.splitlines()[-1] if said else type(error).__name__)
 
 
-class Sparkline(QWidget):
-    """One measure of one host over time, 0-100 %: a label row (the name, the value now), then the
-    area under the line on a sunken panel. Hovering says the value under the pointer and how long
-    ago it was."""
+def _own(psutil) -> tuple[set[int], float, float]:
+    """This process and every process it started: their pids, their CPU seconds, their memory in GB.
+
+    The CPU seconds of a child that ended are in its parent's `children_*` (Linux; a Mac says 0).
+    ponytail: resident sizes added, so a library mapped in every worker counts once per worker
+    (tens of MB each); PSS (`memory_full_info`) if that matters, it reads every mapping.
+    """
+    me = psutil.Process()
+    pids, seconds, total = set(), 0.0, 0
+    for process in [me, *me.children(recursive=True)]:
+        try:
+            with process.oneshot():
+                times, rss = process.cpu_times(), process.memory_info().rss
+        except psutil.Error:  # it ended meanwhile
+            continue
+        pids.add(process.pid)
+        total += rss
+        seconds += times.user + times.system + times.children_user + times.children_system
+    return pids, seconds, total / 1024**3
+
+
+class UsageChart(QWidget):
+    """A load and a memory of one host over time, on one 0-100 % scale: the load (CPU, GPU) as bars,
+    the memory (RAM, VRAM) as a line. Gray is the whole machine, the highlight color the part of it
+    that is this app's; a host that does not say that part is all gray. Hovering the chart says the
+    values under the pointer; over its label row, the tooltip is the one of the card. Without `load` or without `memory`, only the other one."""
 
     _TOP = 18  # the label row
+    _BAR = 5  # px, the least a bar and its gap take: a narrow chart joins several reads in one
 
-    def __init__(self, title: str, parent=None, *, icon: str = "", tip: str = ""):
+    def __init__(self, load: str = "", memory: str = "", parent=None):
         super().__init__(parent)
-        self.title, self.values, self.interval, self.note = title, deque(maxlen=_HISTORY), 5, ""
-        self.icon, self.tip = icon, tip  # drawn before the name; what the measure is, over the label row
-        self.setMinimumSize(120, 70)
+        self.load, self.memory, self.interval = load, memory, 5
+        # each read: the load and the memory, as (whole machine %, this app %), either None if not known
+        self.reads: deque = deque(maxlen=_HISTORY)
+        self.load_note, self.memory_note = ("", "—"), ("", "—")  # (this app, whole machine), as said over the chart
+        self._count = 0
+        self._saying = False  # the tooltip on screen is this chart's
+        self.setMinimumSize(80, 70)
         self.setMouseTracking(True)
 
-    def push(self, value: float | None, note: str = "") -> None:
-        """`note` is said instead of the percent, when given."""
-        self.values.append(value)
-        self.note = note
+    def push(self, load: tuple = (None, None), memory: tuple = (None, None), capacity: float = 0.0) -> None:
+        """`load` as (whole machine, this app) in percent; `memory` the same in GB, of `capacity` GB."""
+        share = lambda gb: None if gb is None or not capacity else 100.0 * gb / capacity  # noqa: E731
+        self.reads.append((tuple(load), (share(memory[0]), share(memory[1]))))
+        self._count += 1
+        if load[0] is not None:
+            self.load_note = ("" if load[1] is None else f"{load[1]:.0f}", f"{load[0]:.0f}%")
+        if memory[0] is not None:
+            self.memory_note = ("" if memory[1] is None else f"{memory[1]:.1f}", f"{memory[0]:.{0 if memory[0] >= 10 else 1}f} GB")
         self.update()
 
-    def _x(self, index: int) -> float:
-        return self.width() * index / max(1, _HISTORY - 1)
+    def _bars(self, size: int) -> list[tuple[int, float, float | None]]:
+        """The load in groups of `size` reads: (first read, mean of the machine, mean of the app). The
+        groups are counted from the first read ever, so a bar keeps its reads as it moves left."""
+        groups: dict[int, list] = {}
+        first = self._count - len(self.reads)
+        for index, (load, _memory) in enumerate(self.reads):
+            if load[0] is not None:
+                groups.setdefault((first + index) // size, []).append(load)
+        mean = lambda values: sum(values) / len(values) if values else None  # noqa: E731
+        return [(group * size - first, mean([v[0] for v in loads]), mean([v[1] for v in loads if v[1] is not None]))
+                for group, loads in groups.items()]
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        pal = self.palette()
-        w, h, top = self.width(), self.height(), self._TOP
-        small = p.font()
-        small.setPixelSize(11)
-        p.setFont(small)
-        faint = pal.color(QPalette.ColorRole.PlaceholderText)
-        p.setPen(faint)
-        left = 0
-        if self.icon:
-            p.drawPixmap(0, 0, _icon(self.icon, faint.name(), top - 4, self.devicePixelRatioF()))
-            left = top
-        p.drawText(left, 0, w - left, top - 4, Qt.AlignLeft | Qt.AlignVCenter, self.title)
-        now = next((v for v in reversed(self.values) if v is not None), None)
-        small.setBold(True)
-        p.setFont(small)
-        p.setPen(pal.color(QPalette.ColorRole.Text))
-        p.drawText(0, 0, w, top - 4, Qt.AlignRight | Qt.AlignVCenter, self.note or ("—" if now is None else f"{now:.0f}%"))
+        pal, w, h, top = self.palette(), self.width(), self.height(), self._TOP
+        accent, ink = pal.color(QPalette.ColorRole.Highlight), pal.color(QPalette.ColorRole.Text)
+        panel = pal.color(QPalette.ColorRole.AlternateBase)
+        neutral = lambda alpha: QColor(ink.red(), ink.green(), ink.blue(), round(255 * alpha))  # noqa: E731
+        self._labels(p, w, top - 4)
         chart = QRectF(0, top, w, h - top)
-        p.setPen(Qt.NoPen)
-        p.setBrush(pal.color(QPalette.ColorRole.AlternateBase))
-        p.drawRoundedRect(chart, 4, 4)
-        p.setPen(QPen(pal.color(QPalette.ColorRole.Mid), 1, Qt.DashLine))
-        p.drawLine(QPointF(4, chart.center().y()), QPointF(w - 4, chart.center().y()))  # the 50 %
-        start = _HISTORY - len(self.values)
-        bottom = h - 1
-        points = [QPointF(self._x(start + i), bottom - (chart.height() - 3) * min(100.0, v) / 100.0)
-                  for i, v in enumerate(self.values) if v is not None]
-        if len(points) < 2:
-            return
-        accent = pal.color(QPalette.ColorRole.Highlight)
-        area = QPainterPath(QPointF(points[0].x(), bottom))
-        for point in points:
-            area.lineTo(point)
-        area.lineTo(QPointF(points[-1].x(), bottom))
-        fill = QColor(accent)
-        fill.setAlphaF(0.38)
         clip = QPainterPath()
         clip.addRoundedRect(chart, 4, 4)
+        p.fillPath(clip, panel)
         p.setClipPath(clip)
-        p.fillPath(area, fill)
-        p.setPen(QPen(accent, 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPolyline(points)
+        p.setPen(QPen(pal.color(QPalette.ColorRole.Mid), 1, Qt.DashLine))
+        p.drawLine(QPointF(4, chart.center().y()), QPointF(w - 4, chart.center().y()))  # the 50 %
+        slot, start = w / _HISTORY, _HISTORY - len(self.reads)
+        height = lambda percent: (chart.height() - 3) * min(100.0, max(0.0, percent)) / 100.0  # noqa: E731
+        if self.load:
+            size = max(1, -(-self._BAR // slot)) if slot else 1
+            for first, whole, own in self._bars(int(size)):
+                x, wide = slot * (start + first), slot * size - 1
+                p.fillRect(QRectF(x, h - height(whole), wide, height(whole)), neutral(0.22))
+                if own:
+                    fill = QColor(accent)
+                    fill.setAlphaF(0.55 if self.memory else 0.85)  # under a line, the line is the stronger
+                    p.fillRect(QRectF(x, h - height(own), wide, height(own)), fill)
+        if self.memory:
+            for part, hue in ((0, neutral(0.62)), (1, accent)):
+                points = QPainterPath()
+                for index, (_load, memory) in enumerate(self.reads):
+                    if memory[part] is not None:
+                        at = QPointF(slot * (start + index + 0.5), h - 1 - height(memory[part]))
+                        points.lineTo(at) if points.elementCount() else points.moveTo(at)
+                if self.load:  # the panel's color around it, to be told from the bars it crosses
+                    p.strokePath(points, QPen(panel, 4.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.strokePath(points, QPen(hue, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+
+    def _labels(self, p: QPainter, w: int, high: int) -> None:
+        """Over the chart: each measure with the mark it is drawn with, this app's value and the whole's."""
+        pal = self.palette()
+        ink, faint = pal.color(QPalette.ColorRole.Text), pal.color(QPalette.ColorRole.PlaceholderText)
+        plain, bold = p.font(), p.font()
+        for font in (plain, bold):
+            font.setPixelSize(11)
+        bold.setBold(True)
+
+        def said(name, note, tight):
+            own, whole = note
+            if tight:
+                whole = whole.removesuffix(" GB")
+            return [(name + " ", plain, faint)] + ([(own, bold, pal.color(QPalette.ColorRole.Highlight)),
+                                                    ("/" if tight else " / ", plain, faint), (whole, plain, ink)]
+                                                   if own else [(whole, bold, ink)])
+
+        def width(texts):
+            return 13 + sum(QFontMetricsF(font).horizontalAdvance(text) for text, font, _hue in texts)
+
+        def draw(x, texts, bars):
+            p.setPen(Qt.NoPen)
+            p.setBrush(faint)
+            if bars:
+                for i, tall in enumerate((5, 9, 7)):
+                    p.drawRect(QRectF(x + 3 * i, high - 2 - tall, 2, tall))
+            else:
+                p.setPen(QPen(faint, 1.6))
+                p.drawPolyline([QPointF(x, high - 4), QPointF(x + 3, high - 8), QPointF(x + 6, high - 6), QPointF(x + 9, high - 10)])
+            x += 13
+            for text, font, hue in texts:
+                p.setFont(font)
+                p.setPen(hue)
+                p.drawText(QRectF(x, 0, w, high), Qt.AlignLeft | Qt.AlignVCenter, text)
+                x += QFontMetricsF(font).horizontalAdvance(text)
+
+        for tight in (False, True):  # a narrow chart leaves out the unit
+            load = said(self.load, self.load_note, tight) if self.load else []
+            memory = said(self.memory, self.memory_note, tight) if self.memory else []
+            if sum(width(texts) + 6 for texts in (load, memory) if texts) <= w:
+                break
+        if load:
+            draw(0, load, True)
+        if memory:
+            draw(w - width(memory) if load else 0, memory, False)
+
+    def _values(self, x: float) -> str:
+        """What the chart says at `x`: the read drawn there, "" where there is none yet."""
+        index = int(x / max(1.0, self.width()) * _HISTORY) - (_HISTORY - len(self.reads))
+        if not 0 <= index < len(self.reads):
+            return ""
+        lines = [f"{name}: {whole:.0f}%" + ("" if own is None else f" · this app {own:.0f}%")
+                 for name, (whole, own) in zip((self.load, self.memory), self.reads[index]) if name and whole is not None]
+        ago = (len(self.reads) - 1 - index) * self.interval
+        return "\n".join([*lines, f"{ago}s ago" if ago else "now"])
 
     def mouseMoveEvent(self, event):
-        if event.position().y() < self._TOP and self.tip:
-            QToolTip.showText(event.globalPosition().toPoint(), self.tip, self)
-            return
-        index = round(event.position().x() / max(1.0, self.width()) * (_HISTORY - 1)) - (_HISTORY - len(self.values))
-        if 0 <= index < len(self.values) and self.values[index] is not None:
-            ago = (len(self.values) - 1 - index) * self.interval
-            QToolTip.showText(event.globalPosition().toPoint(),
-                              f"{self.title}: {self.values[index]:.0f}% · {ago}s ago" if ago else f"{self.title}: {self.values[index]:.0f}% · now", self)
-        else:
+        inside = event.position().y() >= self._TOP
+        if inside:
+            QToolTip.showText(event.globalPosition().toPoint(), self._values(event.position().x()), self)
+        elif self._saying:
             QToolTip.hideText()
+        self._saying = inside
+
+    def event(self, event):
+        # The pointer at rest: Qt asks for a tooltip. Unanswered, the card's (its hardware) would
+        # replace the values; over the labels that is the one wanted.
+        if event.type() == QEvent.Type.ToolTip and event.pos().y() >= self._TOP:
+            QToolTip.showText(event.globalPos(), self._values(event.pos().x()), self)
+            return True
+        return super().event(event)
 
 
 class _Relay(QObject):
     sampled = Signal(str, object)  # host name, Sample
+
+
+_LEGEND = ("<b>Charts</b> bars: CPU and GPU use; line: memory (RAM, VRAM).<br>Gray: the whole machine. In color: this "
+           "app, with its workers and the programs they run (only on this computer).")
 
 
 class _HostCard(QFrame):
@@ -336,13 +486,14 @@ class _HostCard(QFrame):
 
     clicked = Signal(str)
 
-    def __init__(self, name: str, address: str, kind: str, executors: list[str], interval: int | None, parent=None):
+    def __init__(self, name: str, address: str, kind: str, executors: list[str], interval: int | None, parent=None,
+                 *, charts: str = "combined"):
         super().__init__(parent)
         # this machine's pool has no executor row of its own: its jobs say `local`
         self.name, self.address, self.executors = name, address, executors or ([name] if kind == "local" else [])
         self.setObjectName("hostCard")
         self.setProperty("checked", False)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(460 if charts == "separate" else 380)  # four labels need more than two
         self.setCursor(Qt.PointingHandCursor)
         self._where = (f"{address or 'this computer'} · in {', '.join(self.executors) or 'no executor'}"
                        + (f" · read every {interval}s" if interval else ""))
@@ -370,9 +521,9 @@ class _HostCard(QFrame):
         self.queue = kind == "queue"
         self.pages = QStackedWidget(self)
         page = QWidget(self.pages)
-        charts = QHBoxLayout(page)
-        charts.setContentsMargins(0, 0, 0, 0)
-        charts.setSpacing(12)
+        row = QHBoxLayout(page)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(12)
         self.pages.addWidget(page)
         if self.queue:
             # A queue is shared: by default, what its jobs asked of it; behind "Nodes", each node and
@@ -380,7 +531,7 @@ class _HostCard(QFrame):
             self.asked = {}
             for icon, unit, tip in _ASKED:
                 self.asked[icon] = cell = _Asked(icon, unit, tip, page)
-                charts.addWidget(cell, 1)
+                row.addWidget(cell, 1)
             listed = QScrollArea(self.pages)
             listed.setWidgetResizable(True)
             listed.setFrameShape(QFrame.NoFrame)
@@ -402,14 +553,17 @@ class _HostCard(QFrame):
             self.toggle.toggled.connect(lambda on: self.pages.setCurrentIndex(int(on)))
             head.addWidget(self.toggle)
         else:
-            self.cpu, self.mem, self.gpu = (
-                Sparkline("CPU", page, icon="cpu", tip="CPU use of the whole machine, by every program on it"),
-                Sparkline("Memory", page, icon="memory", tip="Memory (RAM) in use on the machine, by every program on it"),
-                Sparkline("GPU", page, icon="gpu", tip="GPU use: the mean over the machine's cards"))
-            for chart in (self.cpu, self.mem, self.gpu):
+            if charts != "separate":
+                self.charts = [UsageChart("CPU", "RAM", page), UsageChart("GPU", "VRAM", page)]
+            else:
+                self.charts = [UsageChart("CPU", "", page), UsageChart("", "RAM", page),
+                               UsageChart("GPU", "", page), UsageChart("", "VRAM", page)]
+            for chart in self.charts:
                 chart.interval = interval or 0
-                charts.addWidget(chart, 1)
-            self.gpu.setVisible(False)  # until a read finds one
+                row.addWidget(chart, 1)
+            self.gpu_charts = self.charts[len(self.charts) // 2:]
+            for chart in self.gpu_charts:
+                chart.setVisible(False)  # until a read finds one
         self.pages.setVisible(interval is not None)
         box.addWidget(self.pages, 1)
         self.said = QLabel("not read: the login node of a queue" if interval is None else "", self)
@@ -432,10 +586,10 @@ class _HostCard(QFrame):
         self.about.setText(" · ".join(said))
 
     def _tip(self, sample: Sample | None) -> None:
-        """The hover of the card: where it is, then what it has (a queue: its nodes)."""
+        """The hover of the card: where it is, what it has (a queue: its nodes), how to read its charts."""
         lines = [html.escape(self._where)]
         if sample is not None:
-            lines += [queue_summary(sample.nodes)] if self.queue else hardware_lines(sample)
+            lines += [queue_summary(sample.nodes)] if self.queue else [*hardware_lines(sample), _LEGEND]
         self.setToolTip("<br>".join(lines + ["<i>Click: only its jobs</i>"]))
 
     def set_jobs(self, active: int, cpus: int, asked: dict | None = None) -> None:
@@ -464,13 +618,19 @@ class _HostCard(QFrame):
         if self.queue:
             self._list(sample.nodes)
             return
-        self.cpu.push(sample.cpu)
-        self.mem.push(sample.mem, f"{sample.mem_used_gb:.1f}/{sample.mem_total_gb:.0f} GB")
-        if sample.gpus:  # ponytail: the mean over the cards; one chart per card when a host has several that differ
-            util = sum(g[0] for g in sample.gpus) / len(sample.gpus)
-            self.gpu.title = f"GPU {len(sample.gpus)}×"
-            self.gpu.push(util)
-            self.gpu.setVisible(True)
+        for chart in self.charts[:len(self.charts) // 2]:
+            chart.push((sample.cpu, sample.own_cpu), (sample.mem_used_gb, sample.own_gb), sample.mem_total_gb)
+        if not sample.gpus:
+            return
+        # ponytail: the cards as one; one chart per card when a host has several that differ
+        n, own = len(sample.gpus), sample.own_gpus
+        for chart in self.gpu_charts:
+            if chart.load:
+                chart.load = f"GPU {n}×" if n > 1 else "GPU"
+            chart.push((sum(g[0] for g in sample.gpus) / n, None if own is None else sum(g[0] for g in own) / n),
+                       (sum(g[1] for g in sample.gpus) / 1024, None if own is None else sum(g[1] for g in own) / 1024),
+                       sum(g[2] for g in sample.gpus) / 1024)
+            chart.setVisible(True)
 
     def _list(self, nodes: list[dict]) -> None:
         """One row for each node: its state, then what the queue's jobs have taken of it."""
@@ -571,13 +731,14 @@ class HostsStrip(QScrollArea):
     only the jobs of its executors (`filter_changed` gives their names, or None for all).
 
     `hosts()` gives `(name, address, kind, executors, interval_s or None)` for each host; by
-    default they come from `workspace` (see `workspace_hosts`).
+    default they come from `workspace` (see `workspace_hosts`). `charts`: see `MonitorConfig`.
     """
 
     filter_changed = Signal(object)
 
-    def __init__(self, workspace=None, *, hosts=None, parent=None):
+    def __init__(self, workspace=None, *, hosts=None, parent=None, charts: str = "combined"):
         super().__init__(parent)
+        self._charts = charts
         self.hosts, self._workspace = hosts or (lambda: workspace_hosts(workspace)), workspace
         self._cards: dict[str, _HostCard] = {}
         self._chosen: str | None = None
@@ -601,6 +762,14 @@ class HostsStrip(QScrollArea):
         self.stop()
         super().hideEvent(event)
 
+    def set_charts(self, charts: str) -> None:
+        """Another layout of the charts (see `MonitorConfig.charts`), now if the strip is shown."""
+        if charts == self._charts:
+            return
+        self._charts = charts
+        if self.isVisible():
+            self.start()
+
     def start(self) -> None:
         self.stop()
         self._stop = stop = threading.Event()
@@ -616,7 +785,7 @@ class HostsStrip(QScrollArea):
         else:
             failed = ""
         for name, address, kind, executors, interval in listed:
-            self._cards[name] = card = _HostCard(name, address, kind, executors, interval, body)
+            self._cards[name] = card = _HostCard(name, address, kind, executors, interval, body, charts=self._charts)
             card.set_checked(name == self._chosen)
             card.clicked.connect(self._choose)
             row.addWidget(card, 145 if kind == "local" else 100)
@@ -714,5 +883,5 @@ def workspace_hosts(workspace) -> list[tuple[str, str, str, list[str], int | Non
     return [tuple(row) for row in rows.values()]
 
 
-__all__ = ["HostsStrip", "INTERVALS", "Sample", "Sparkline", "from_nodes", "parse", "parse_metrics", "queue_asked",
-           "queue_summary", "workspace_hosts"]
+__all__ = ["HostsStrip", "INTERVALS", "Sample", "UsageChart", "from_nodes", "parse", "parse_metrics", "parse_pmon",
+           "queue_asked", "queue_summary", "workspace_hosts"]

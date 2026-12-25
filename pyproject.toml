@@ -31,11 +31,12 @@ dependencies = [
 
 [project.optional-dependencies]
 monitor = ["pydantic>=2.0"]
-projects = ["ms_flow>=0.10.0"]
+libraries = ["ms_flow>=0.14.0"]
+projects = ["ms_flow>=0.14.0"]
 pymol = ["pymol-open-source>=3.2.0a0"]
 steps = ["ms_env>=0.4.1"]
 table = ["sqlmodel>=0.0.14"]
-all = ["ms_components[monitor,projects,pymol,steps,table]"]
+all = ["ms_components[libraries,monitor,projects,pymol,steps,table]"]
 # Test + development tooling.
 dev = ["ms_components[all]", "pytest>=7.0"]
 

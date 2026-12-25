@@ -15,7 +15,7 @@ pip install "ms_components[table,pymol]"
 pip install "ms_components[all]"
 ```
 
-The extras are `table` (SQLModel), `monitor` (Pydantic), `projects` (`ms_flow`),
+The extras are `table` (SQLModel), `monitor` (Pydantic), `projects` and `libraries` (`ms_flow`),
 `pymol` (`pymol-open-source` alpha wheels), and `steps` (`ms_env`). `dev` adds
 all integrations and pytest. Extras change which dependencies are installed,
 not which component files are shipped.
@@ -33,6 +33,7 @@ the installation command.
 | `ms_components.ms_monitor` | Job monitor for an `ms_flow` workspace: cancel, resume, move |
 | `ms_components.ms_executors` | Hosts and executors: Settings pages and the panel that starts them |
 | [`ms_components.ms_projects`](project_form_events.md) | Project browser, project menu, and form lifecycle events |
+| `ms_components.ms_libraries` | The libraries registered in MolSuite: manager, or an app's picker |
 | `ms_components.ms_settings` | Typed editor for application settings |
 | `ms_components.ms_pymol` | PyMOL dock and control bar |
 | `ms_components.ketcher` | Ketcher molecule editor dialog |

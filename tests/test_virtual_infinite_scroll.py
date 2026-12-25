@@ -181,7 +181,7 @@ def test_virtual_scroll_refreshes_persistent_widgets():
     view.close()
 
 
-def _small_view(app, height=400):
+def _small_view(app, height=400, count=300):
     config = TableConfig(
         model_class=_VirtualRow,
         columns=[ColumnDef("id"), ColumnDef("name")],
@@ -189,7 +189,7 @@ def _small_view(app, height=400):
         load_mode=TableLoadMode.INFINITE,
         show_vertical_header=True,
     )
-    view = SmartTableView(_make_db(300), config)
+    view = SmartTableView(_make_db(count), config)
     view.resize(400, height)
     view.show()
     _settle(app)
@@ -251,14 +251,15 @@ def test_shift_selects_global_range_across_scroll():
     QTest.mouseClick(view._table.viewport(), Qt.LeftButton, Qt.ShiftModifier, rect.center())
     _settle(app)
     first = max(3, view._model.window_start + 1)  # ids = row + 1; ranges keep only the loaded window
-    assert _ids(view) == list(range(first, 105))
+    kept = [3] if first > 3 else []  # the anchor's mark, when its row left the window
+    assert _ids(view) == list(range(first, 105)) + kept
 
     # Shift+Down extends the same range by one row.
     QApplication.sendEvent(
         view._table, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.ShiftModifier)
     )
     _settle(app)
-    assert _ids(view) == list(range(first, 106))
+    assert _ids(view) == list(range(first, 106)) + kept
 
     # Ctrl+A selects every loaded row, not just the visible ones.
     QApplication.sendEvent(
@@ -266,4 +267,30 @@ def test_shift_selects_global_range_across_scroll():
     )
     _settle(app)
     assert len(_ids(view)) == view._model.loaded_count > view._viewport_row_capacity()
+    view.close()
+
+
+def test_ctrl_marks_outlive_the_rows_scrolled_out_of_the_window():
+    """A row marked at the top stays marked (and is returned) after scrolling evicts it, and is
+    highlighted again when it loads back."""
+    app = QApplication.instance() or QApplication(["ms-table-marked-test"])
+    view = _small_view(app, count=3000)
+    view._table.selectRow(2)  # id 3, a plain click
+    view._table.verticalScrollBar().setValue(2900)
+    _settle(app)
+    assert view._model.window_start > 2  # evicted
+    rect = view._table.visualRect(view._table.model().index(1, 1))
+    QTest.mouseClick(view._table.viewport(), Qt.LeftButton, Qt.ControlModifier, rect.center())
+    _settle(app)
+    far = view._table.model().index(1, 0).data(Qt.DisplayRole)
+    assert sorted(_ids(view)) == sorted([3, int(far)])
+
+    view._table.verticalScrollBar().setValue(0)
+    _settle(app)
+    assert 2 in view._virtual_selected_rows  # shown selected again
+    assert sorted(_ids(view)) == sorted([3, int(far)])
+
+    view._table.selectRow(5)  # a plain click: the marks are this row only
+    _settle(app)
+    assert _ids(view) == [6]
     view.close()

@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QHelpEvent, QMouseEvent, QWheelEvent
+from PySide6.QtWidgets import QAbstractSlider, QApplication
 
-from ms_components.ms_monitor.detail import JobDetail, counts, grid_window, layout_cells
-from ms_components.ms_monitor.models import FailureState, JobMonitorState, ProjectMonitorState, TaskMonitorState
+from ms_components.ms_monitor.detail import ChunkGrid, JobDetail, _colors
+from ms_components.ms_monitor.jobs import JobList
+from ms_components.ms_monitor.models import FailureState, JobMonitorState, ProjectMonitorState, TaskMonitorState, group_chunks
 from ms_components.ms_monitor.polling import _Speeds
 from ms_components.ms_monitor.widget import MolSuiteMonitorWidget
 
@@ -25,15 +27,169 @@ def _job(**changes) -> JobMonitorState:
     return JobMonitorState(**{**values, **changes})
 
 
-def test_the_grid_shows_a_thousand_chunks_at_most_and_moves_on_as_the_work_does():
-    assert layout_cells(40, 120, 60) == (10, 2, 5)  # few: big cells, filled column by column
-    assert grid_window(bytes([2] * 900), 0) == 0  # all of them fit
-    work = bytes([2] * 999 + [1] + [0] * 2000)  # the furthest that began is at the window's end
-    assert grid_window(work, 0) == 500
-    assert grid_window(bytes([2] * 1400 + [1] + [0] * 1599), 500) == 500  # not yet: it holds still
-    assert grid_window(bytes([2] * 1500 + [0] * 1500), 500) == 1000  # 1,500 reached: back to 500 in
-    assert grid_window(bytes([2] * 2990 + [0] * 10), 1500) == 2000  # never past the last full window
-    assert counts(bytes([2, 2, 3, 1, 0, 0])) == [2, 1, 2, 1]
+def test_six_chunks_stay_in_source_order_across_retries():
+    QApplication.instance() or QApplication([])
+    grid = ChunkGrid()
+    grid.resize(300, 100)
+    samples = (
+        ((0, 1, 3, 2, 0, 2), "1 assigned"),
+        ((0, 0, 3, 2, 1, 2), "1 pending"),
+        ((0, 1, 3, 2, 1, 2), "1 assigned"),
+        ((0, 2, 3, 2, 1, 2), "1 done"),
+    )
+    grid.set_groups(group_chunks(bytes(samples[0][0]), 6))
+    geometry = tuple(grid._geometry)
+    for states, second in samples:
+        grid.set_groups(group_chunks(bytes(states), 6))
+        assert tuple(grid._geometry) == geometry
+        assert grid.groups.counts == tuple(tuple(int(at == state) for at in range(5)) for state in states)
+        assert second in grid._cell_tooltip(1)
+    assert all(rect.top() == 0 for rect, _, _ in geometry)
+    assert grid._cell_tooltip(2).startswith("Chunk 3\n0 done") and "1 failed" in grid._cell_tooltip(2)
+    grid.resize(80, 100)
+    image = grid.grab().toImage()  # Deliver the resize without opening a top-level window.
+    assert grid._geometry[3][0].top() > 0
+    assert grid._cell_tooltip(2).startswith("Chunk 3\n0 done")
+    failed_cell = grid._geometry[2][0].toRect()
+    failed_color = _colors()[3].rgb()
+    assert image.pixelColor(failed_cell.center()).rgb() == failed_color
+    assert image.pixelColor(failed_cell.topLeft() + QPoint(4, 4)).rgb() == failed_color
+
+
+@pytest.mark.parametrize(("total", "per_cell", "cells"), [
+    (100, 1, 100), (1_000, 1, 1_000), (1_001, 50, 21), (36_160, 200, 181), (10_000_000, 10_000, 1_000),
+])
+def test_grouping_covers_known_total_even_when_the_source_has_more_to_feed(total, per_cell, cells):
+    groups = group_chunks(bytes([2, 0, 3, 1, 2, 1]), total)
+    assert (groups.per_cell, len(groups.counts)) == (per_cell, cells)
+    assert tuple(map(sum, zip(*groups.counts))) == (total - 5, 2, 2, 1, 0)
+    assert groups.counts[-1] == (total - (cells - 1) * per_cell, 0, 0, 0, 0)
+
+
+def test_grouped_grid_renders_partial_completion_and_both_markers(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    grid = ChunkGrid()
+    grid.resize(600, 640)  # 181 cells of 200 chunks at the largest size
+    states = b"\x02" * 200 + b"\x03" + bytes(35_799) + b"\x03\x01" + b"\x02" * 80
+    groups = group_chunks(states, 36_160)
+    grid.set_groups(groups)
+    image = grid.grab().toImage()
+    pending, running, done, failed, _ = _colors()
+
+    def pixel(at, x, y):
+        rect = grid._geometry[at][0]
+        return image.pixelColor(int(rect.left()) + x, int(rect.top()) + y).rgb()
+
+    assert pixel(0, 18, 8) == done.rgb()
+    assert pixel(1, 18, 29) == pending.rgb()
+    assert pixel(1, 27, 9) == failed.rgb()
+    assert pixel(1, 1, 18) == pending.rgb()
+    assert pixel(180, 18, 8) == pending.rgb()
+    assert pixel(180, 18, 29) == done.rgb()
+    assert pixel(180, 1, 18) == running.rgb()
+    assert pixel(180, 34, 18) == running.rgb()
+    assert pixel(180, 27, 9) == failed.rgb()
+    rect = grid._geometry[-1][0]
+    point = rect.center().toPoint()
+    shown = []
+    tooltip = SimpleNamespace(showText=lambda pos, text, *args: shown.append(text), hideText=lambda: None)
+    monkeypatch.setattr("ms_components.ms_monitor.detail.QToolTip", tooltip)
+    app.sendEvent(grid, QHelpEvent(QEvent.Type.ToolTip, point, grid.mapToGlobal(point)))
+    assert shown == ["Chunks 36,001–36,160\n80 done · 0 writing · 1 assigned · 78 pending · 1 failed\n50.0% done"]
+    gap = QPoint(int(rect.right()) + 2, point.y())
+    app.sendEvent(grid, QHelpEvent(QEvent.Type.ToolTip, gap, grid.mapToGlobal(gap)))
+    assert len(shown) == 1
+
+
+def test_chunk_grid_waits_for_a_consistent_total_and_rebuilds_on_a_total_change(monkeypatch):
+    QApplication.instance() or QApplication([])
+    detail = JobDetail()
+    for total, message in ((0, "Total unknown"), (1, "Updating total")):
+        detail._show_grid(_job(chunks_total=total, chunk_states=b"\x02\x01"))
+        assert detail._grid.groups is None
+        assert detail._grid_meta.text() == message
+    detail._show_grid(_job(chunks_total=4, chunk_states=b"\x02\x01"))
+    assert detail._grid.groups.counts[-1] == (1, 0, 0, 0, 0)
+    assert detail._grid_legend.toolTip() == "1 done · 0 writing · 1 assigned · 2 pending · 0 failed"
+
+    job = _job(chunks_total=36_160, chunk_states=b"\x02\x01")
+
+    def unexpected_scan(*args):
+        pytest.fail("the GUI should use the precomputed groups")
+
+    monkeypatch.setattr("ms_components.ms_monitor.models.group_chunks", unexpected_scan)
+    detail._show_grid(job)
+    assert detail._grid.groups is job.chunk_groups and "up to 200 chunks" in detail._grid_meta.text()
+
+
+def test_chunk_detail_follows_running_work_and_keeps_manual_selection_and_scroll():
+    app = QApplication.instance() or QApplication([])
+    reads = []
+
+    class States(bytes):
+        def __getitem__(self, key):
+            reads.append(key)
+            return super().__getitem__(key)
+
+    def snapshot(active):
+        return _job(chunks_total=36_160, chunk_states=States(bytes(active) + b"\x01"))
+
+    detail = JobDetail()
+    detail._chunk_scroll.resize(500, 135)
+    detail.set_job(snapshot(990))
+    grid, scroll = detail._grid, detail._chunk_scroll
+    visible = scroll.grid
+    bar = scroll.verticalScrollBar()
+    assert detail._chunk_detail.isVisibleTo(detail) and grid.selected == 4
+    assert detail._follow_chunks.isChecked() and bar.value() > 0
+    assert visible.first + visible.selected == 990
+    assert visible.groups.counts[visible.selected] == (0, 1, 0, 0, 0)
+
+    detail.set_job(snapshot(2_590))
+    assert grid.selected == 12 and visible.first + visible.selected == 2_590
+    stable_top = bar.value()
+    detail.set_job(snapshot(2_591))
+    assert bar.value() == stable_top
+    cursor = QPoint(20, 20)
+    wheel = QWheelEvent(QPointF(cursor), QPointF(visible.mapToGlobal(cursor)), QPoint(), QPoint(0, 120),
+                        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+    app.sendEvent(visible, wheel)
+    manual_top = bar.value()
+    assert manual_top < stable_top and not detail._follow_chunks.isChecked()
+    detail.set_job(snapshot(2_592))
+    assert grid.selected == 12 and bar.value() == manual_top
+
+    point = grid._geometry[5][0].center()
+    mouse = QMouseEvent(QEvent.Type.MouseButtonRelease, point, QPointF(grid.mapToGlobal(point.toPoint())),
+                        Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+    app.sendEvent(grid, mouse)
+    assert grid.selected == 5 and detail._chunk_range.text() == "Chunks 1,001–1,200"
+    assert visible._cell_tooltip(0).startswith("Chunk 1,001\n0 done · 0 writing · 0 assigned · 1 pending")
+    bar.triggerAction(QAbstractSlider.SliderToMaximum)
+    bottom = bar.value()
+    detail.set_job(snapshot(8_000))
+    assert grid.selected == 5 and bar.value() == bottom
+    assert visible._cell_tooltip(len(visible.groups.counts) - 1).startswith("Chunk 1,200\n")
+
+    detail._follow_chunks.click()
+    assert grid.selected == 40 and visible.first + visible.selected == 8_000
+    assert reads and all(0 < part.stop - part.start < 500 for part in reads)
+
+    detail.set_job(_job(job_id="small", chunks_total=6, chunk_states=bytes(6)))
+    assert grid.selected is None and not detail._chunk_detail.isVisibleTo(detail)
+
+
+def test_chunk_detail_shows_whole_group_when_it_fits():
+    QApplication.instance() or QApplication([])
+    detail = JobDetail()
+    detail._chunk_scroll.resize(500, 135)
+    detail.set_job(_job(chunks_total=1_001, chunk_states=b"\x00\x01\x03"))
+    scroll = detail._chunk_scroll
+    scroll.resize(500, 135)  # showing the strip laid it out narrow (hidden: no resize event)
+    scroll._refresh()
+    assert scroll.verticalScrollBar().maximum() == 0
+    assert len(scroll.grid.groups.counts) == 50
+    assert scroll.grid._cell_tooltip(2).startswith("Chunk 3\n0 done · 0 writing · 0 assigned · 0 pending · 1 failed")
 
 
 def test_speed_is_that_of_the_last_minutes_and_goes_once_the_job_ends():
@@ -57,6 +213,22 @@ def test_a_measured_job_has_the_speed_of_its_items_and_its_history_in_chunks():
     assert (job.throughput_eps, job.items_eps, job.throughput_history) == (1.0, 30.0, [1.0])
 
 
+def test_measured_eta_and_percent_use_molecules_while_the_grid_uses_chunks():
+    QApplication.instance() or QApplication([])
+    job = _job(chunks_total=8500, chunks_done=496, chunks_failed=0, throughput_eps=4.3,
+               items_unit="molecules", items_done=1_769_219, items_total=33_630_149, items_eps=15_429.1,
+               estimate_from_items=True, chunk_states=bytes([2]) * 496 + bytes([1]))
+    detail = JobDetail()
+    detail.set_job(job)
+    assert job.seconds_left == pytest.approx((33_630_149 - 1_769_219) / 15_429.1)
+    assert detail._left.value.text() != "…"
+    assert detail._pct.text() == "5.3%"
+    assert detail._progress.value.text() == "496 / 8,500"
+    assert job.chunk_groups.total == 8500
+    job.chunks_total = 0  # an executor that still cannot estimate its chunk count
+    assert job.seconds_left > 0 and job.progress_percent == pytest.approx(5.26, abs=0.02)
+
+
 def test_the_throughput_card_leads_with_chunks_and_says_the_items_under_them():
     QApplication.instance() or QApplication([])
     detail = JobDetail()
@@ -70,12 +242,20 @@ def test_the_throughput_card_leads_with_chunks_and_says_the_items_under_them():
     detail.set_job(_job(throughput_eps=0.0, items_unit="ligands", items_done=0, items_total=9))  # none settled yet
     assert detail._speed.sub.text() == "— ligands/min"
     detail.set_job(_job(throughput_eps=2.0))  # one the application does not measure: as before
-    assert detail._speed.unit.text() == "chunks/s" and "tasks" in detail._speed.sub.text()
+    assert detail._speed.unit.text() == "chunks/s" and "executing" in detail._speed.sub.text()
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [(5, "0:05"), (65, "1:05"), (3600, "1:00:00"), (90061, "25:01:01")])
+def test_job_detail_shows_elapsed_seconds_in_summary_and_header(seconds, expected):
+    QApplication.instance() or QApplication([])
+    start = datetime(2026, 1, 1)
+    detail = JobDetail()
+    detail.set_job(_job(status="completed", started_at=start, finished_at=start + timedelta(seconds=seconds)))
+    assert detail._fact["elapsed"].text() == expected
+    assert f"elapsed {expected}" in detail._meta.text()
 
 
 def test_a_job_that_completed_with_nothing_to_run_says_so_and_not_completed():
-    from datetime import timedelta
-
     from ms_components.ms_monitor.jobs import badge_of, counts_label
     QApplication.instance() or QApplication([])
     start = datetime.now()
@@ -92,6 +272,10 @@ def test_a_job_that_completed_with_nothing_to_run_says_so_and_not_completed():
     assert badge_of(done)[0] == "COMPLETED" and counts_label(done) == "2/2 · took 5s"
     assert badge_of(_job(status="failed", chunks_total=0, chunks_done=0, chunks_failed=0))[0] == "FAILED"
     assert badge_of(_job(status="running", chunks_total=0, chunks_done=0, chunks_failed=0))[0] == "RUNNING"
+    # Running for the engine with nothing started yet: it waits for room behind other jobs.
+    waiting = dict(status="running", chunks_done=0, chunks_failed=0, chunks_running=0)
+    assert badge_of(_job(**waiting))[0] == "QUEUED"
+    assert badge_of(_job(**waiting, note="reading the file"))[0] == "RUNNING"
 
 
 def test_the_detail_shows_the_numbers_the_tasks_and_the_failures_grouped():
@@ -105,10 +289,10 @@ def test_the_detail_shows_the_numbers_the_tasks_and_the_failures_grouped():
                         task_steps=("read the shard", "prepare <each>")))
 
     assert detail._left.value.text() == "10s"
-    assert detail._progress.value.text() == "2 / 8" and detail._pct.text() == "38%" and "1 pending" in detail._legend.text()
-    assert detail._bar.parts == (2, 4, 1, 1) and (detail._speed.value.text(), detail._speed.unit.text()) == ("30.0", "chunks/min")
-    assert detail._grid.isVisibleTo(detail) and detail._grid.cells == bytes([2, 2, 3, 1, 1, 1, 1, 0])
-    assert detail._tabs.tabText(detail._tabs.indexOf(detail._running)) == "Running  5"
+    assert detail._progress.value.text() == "2 / 8" and detail._pct.text() == "38%" and detail._legend[0][0].text() == "1"
+    assert detail._bar.parts == (2, 0, 4, 1, 1) and (detail._speed.value.text(), detail._speed.unit.text()) == ("30.0", "chunks/min")
+    assert detail._grid.isVisibleTo(detail) and detail._grid_legend.toolTip() == "2 done · 0 writing · 4 assigned · 1 pending · 1 failed"
+    assert detail._tabs.tabText(detail._tabs.indexOf(detail._running)) == "Tasks  5"
     # what a chunk takes over the tasks that ended, times the chunks a task carries, says which is slow
     assert "1 slow" in detail._tab_meta.text() and "12 chunks" in detail._tab_meta.text() and "10.0s" in detail._tab_meta.text()
     slow = detail._tasks.topLevelItem(3)
@@ -155,7 +339,7 @@ def test_a_campaign_keeps_summary_first_and_shows_steps_and_queue_progress():
     assert detail._steps.topLevelItemCount() == 2
     row = detail._tasks.topLevelItem(0)
     assert detail._tasks.topLevelItemCount() == 1 and row.text(0) == campaign.note and row.text(5) == "38%"
-    assert detail._tabs.tabText(detail._tabs.indexOf(detail._running)) == "Running  1"
+    assert detail._tabs.tabText(detail._tabs.indexOf(detail._running)) == "Tasks  1"
     assert detail._fact["key"].text() == "c5062d49…" and detail._fact["key"].toolTip() == key
     detail._tabs.setCurrentWidget(detail._errors_tab)
     detail.set_job(campaign)  # a poll of the same one keeps the tab chosen
@@ -484,16 +668,172 @@ def test_a_titled_job_shows_its_title_and_keeps_its_name_in_the_tooltip():
     assert detail._name.text() == "amdock_docking_job" and detail._name.toolTip() == ""
 
 
-def test_a_job_submitted_after_others_still_going_says_it_waits_for_them_by_name():
+def test_a_job_submitted_after_others_still_going_says_it_waits_for_them_by_name(monkeypatch):
     from ms_components.ms_monitor.jobs import counts_label
 
     QApplication.instance() or QApplication([])
     widget = MolSuiteMonitorWidget()
     prep = _job(job_id="prep", name="prepare", title="Prepare receptors")
     ended = _job(job_id="ended", name="import", status="completed")
-    dock = _job(job_id="dock", name="dock", status="waiting", chunks_done=0, chunks_failed=0, after=("prep", "ended", "gone"))
+    dock = _job(job_id="dock", name="dock", status="waiting", chunks_done=0, chunks_failed=0,
+                after=("prep", "ended", "gone"), chunk_states=b"")
     free = _job(job_id="free", name="score", status="waiting", chunks_done=0, chunks_failed=0, after=("ended",))
+
+    def unexpected_scan(*args):
+        pytest.fail("adding the waiting note should preserve the precomputed groups")
+
+    monkeypatch.setattr("ms_components.ms_monitor.models.group_chunks", unexpected_scan)
     widget.update_snapshot(ProjectMonitorState(project_id="p", has_project=True, jobs=[prep, ended, dock, free]))
-    said = {job.job_id: counts_label(job) for job in widget._jobs_view.jobs()}
+    jobs = {job.job_id: job for job in widget._jobs_view.jobs()}
+    said = {job_id: counts_label(job) for job_id, job in jobs.items()}
     assert said["dock"].endswith("· waits for Prepare receptors")
     assert "waits for" not in said["free"]  # what it came after has ended: it waits for room, not for a job
+    assert jobs["dock"].chunk_groups is dock.chunk_groups
+
+
+def test_cards_and_grid_count_from_the_same_chunk_bytes():
+    """The snapshot's counters are a moment older than the bytes: the bytes win, and every place adds up."""
+    QApplication.instance() or QApplication([])
+    job = _job(chunks_total=10, chunks_done=1, chunks_failed=0, chunks_running=9,  # stale counters
+               chunk_states=bytes([2, 2, 2, 3, 1, 4]))
+    assert (job.chunks_done, job.chunks_computed, job.chunks_running, job.chunks_failed) == (3, 1, 1, 1)
+    detail = JobDetail()
+    detail.set_job(job)
+    assert detail._bar.parts == (3, 1, 1, 1, 4) and sum(detail._bar.parts) == 10
+    assert detail._grid_legend.toolTip() == "3 done · 1 writing · 1 assigned · 4 pending · 1 failed"
+    assert (detail._legend[4][0].text(), detail._legend[0][0].text()) == ("1", "4")
+
+
+def test_a_computed_chunk_has_its_own_color_until_it_is_delivered():
+    QApplication.instance() or QApplication([])
+    grid = ChunkGrid()
+    grid.resize(200, 200)
+    grid.set_groups(group_chunks(bytes([4, 2]), 2))
+    image = grid.grab().toImage()
+    computed, done = _colors()[4], _colors()[2]
+    centers = [grid._geometry[at][0].center().toPoint() for at in (0, 1)]
+    assert [image.pixelColor(at).rgb() for at in centers] == [computed.rgb(), done.rgb()]
+    assert computed.rgb() != done.rgb()
+
+
+def test_cancel_offers_to_keep_the_jobs_waiting_for_the_selected_one():
+    QApplication.instance() or QApplication([])
+    widget = MolSuiteMonitorWidget()
+    calls = []
+    widget._bridge = SimpleNamespace(cancel_job=lambda job_id, **kw: calls.append((job_id, kw)) or False,
+                                     select_job=lambda job_id: None, get_job_detail=lambda job_id: None)
+    gen = _job(job_id="gen", name="3d")
+    prep = _job(job_id="prep", name="prepare", title="Prepare ligands", status="waiting", after=("gen",))
+    widget.update_snapshot(ProjectMonitorState(project_id="p", has_project=True, jobs=[gen, prep]))
+    widget._jobs_view.select_job("gen")
+    menu = widget._cancel_button.menu()
+    assert menu is not None and "Prepare ligands" in menu.actions()[0].text()
+    menu.actions()[1].trigger()
+    assert calls == [("gen", {"keep_dependents": True})]
+    widget._jobs_view.select_job("prep")  # nothing waits for it: a plain button
+    assert widget._cancel_button.menu() is None
+
+
+def test_a_long_note_wraps_under_the_bar_and_the_row_grows():
+    QApplication.instance() or QApplication([])
+    jobs = JobList()
+    jobs.resize(360, 400)
+    waits = ", ".join(f"Prepare receptors {n}" for n in range(6))
+    jobs.set_jobs([_job(job_id="a", status="waiting", note="waits for " + waits, chunks_done=0, chunks_failed=0),
+                      _job(job_id="b")])
+    jobs.doItemsLayout()
+    tall, short = (jobs.visualItemRect(jobs.item(i)).height() for i in range(2))
+    assert short == 58 and tall > 58 + 20  # the whole note shows, on lines of its own
+
+
+def test_the_charts_show_this_apps_part_of_the_machine():
+    import sys
+    import time
+
+    QApplication.instance() or QApplication([])
+    from ms_components.ms_monitor.resources import Sample, _HostCard, _Reader
+
+    reader = _Reader("")  # this machine: the app and what it started
+    child = subprocess.Popen([sys.executable, "-c", "b = bytearray(200 << 20); b[::4096] = b'1' * len(b[::4096])\nwhile True: pass"])
+    try:
+        assert reader.read().own_cpu is None  # the first read only starts the count
+        time.sleep(1.0)
+        sample = reader.read()
+    finally:
+        child.kill()
+        child.wait()
+    assert 0.2 < sample.own_gb < sample.mem_used_gb
+    assert 0 < sample.own_cpu <= sample.cpu
+
+    card = _HostCard("here", "", "local", [], 30)
+    card.apply(Sample(cpu=40, mem=50, mem_used_gb=16, mem_total_gb=32, own_cpu=10, own_gb=4,
+                      gpus=[(80, 3072, 6144), (0, 0, 6144)], own_gpus=[(60, 1024), (0, 0)]))
+    cpu, gpu = card.charts
+    assert cpu.reads[-1] == ((40, 10), (50.0, 12.5)) and cpu.memory_note == ("4.0", "16 GB")
+    assert gpu.reads[-1] == ((40, 30), (25.0, 100 / 12)) and gpu.load == "GPU 2×"
+    card.apply(Sample(cpu=40, mem=50, mem_used_gb=16, mem_total_gb=32))  # a remote host: the machine only
+    assert cpu.reads[-1] == ((40, None), (50.0, None)) and cpu.memory_note == ("", "16 GB")
+    for chart in card.charts:
+        chart.resize(240, 80)
+        chart.grab()
+
+
+def test_the_charts_change_layout_while_shown():
+    QApplication.instance() or QApplication([])
+    from ms_components.ms_monitor.resources import HostsStrip
+
+    strip = HostsStrip(hosts=lambda: [("here", "", "local", [], None)])
+    strip.show()
+    names = lambda: [(chart.load, chart.memory) for chart in strip._cards["here"].charts]  # noqa: E731
+    assert names() == [("CPU", "RAM"), ("GPU", "VRAM")]
+    strip.set_charts("separate")
+    assert names() == [("CPU", ""), ("", "RAM"), ("GPU", ""), ("", "VRAM")]
+    strip.close()
+
+
+def test_a_bar_keeps_its_reads_as_the_chart_moves():
+    QApplication.instance() or QApplication([])
+    from ms_components.ms_monitor.resources import _HISTORY, UsageChart
+
+    chart = UsageChart("CPU")
+    for value in range(_HISTORY + 1):  # one more than it keeps
+        chart.push((value, None))
+    before = [bar[1:] for bar in chart._bars(4)]
+    chart.push((99, None))
+    assert [bar[1:] for bar in chart._bars(4)][1:-1] == before[1:-1]
+
+
+def test_the_pointer_at_rest_on_a_chart_keeps_its_values_and_on_its_labels_says_the_hardware():
+    app = QApplication.instance() or QApplication([])
+    from PySide6.QtWidgets import QToolTip
+    from ms_components.ms_monitor.resources import Sample, _HostCard
+
+    card = _HostCard("local", "", "local", [], 5)
+    card.apply(Sample(cpu=9.0, own_cpu=4.0, mem_used_gb=9.0, mem_total_gb=45.0,
+                      hardware={"cpu": "Ryzen 7", "threads": 16, "gpus": []}))
+    card.show()
+    app.processEvents()
+    chart = card.charts[0]
+
+    def rest(x, y):
+        QToolTip.hideText()
+        app.sendEvent(chart, QHelpEvent(QEvent.Type.ToolTip, QPoint(x, y), chart.mapToGlobal(QPoint(x, y))))
+        return QToolTip.text()
+
+    assert rest(chart.width() - 1, chart.height() - 5) == "CPU: 9% · this app 4%\nRAM: 20%\nnow"
+    assert "Ryzen 7" not in rest(2, chart.height() - 5)  # no read there yet: nothing, not the hardware
+    assert "Ryzen 7" in rest(5, 5) and "<b>Charts</b>" in card.toolTip()
+    card.close()
+
+
+def test_the_gpu_part_of_this_app_is_read_by_the_name_of_the_column():
+    from ms_components.ms_monitor.resources import parse_pmon
+
+    said = ("# gpu         pid   type     sm    mem    enc    dec    jpg    ofa     fb   ccpm    command\n"
+            "# Idx           #    C/G      %      %      %      %      %      %     MB     MB    name\n"
+            "    0         10     C     30      4      -      -      -      -    500      0    vina\n"
+            "    0         11     C      -      -      -      -      -      -     40      0    vina\n"
+            "    1         10     C      5      0      -      -      -      -    100      0    vina\n"
+            "    0         99     G     20      1      -      -      -      -    300      0    Xorg\n"
+            "    1          -     -      -      -      -      -      -      -      -      -    -\n")
+    assert parse_pmon(said, {10, 11}, 2) == [(30, 540), (5, 100)]

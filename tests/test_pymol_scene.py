@@ -132,6 +132,24 @@ def test_reloading_an_object_in_a_comparison_keeps_its_grid_slot():
     assert dock.cmd.objects == {"a": 1, "b": 2}
 
 
+def test_additive_roles_skip_missing_objects_before_calling_pymol(monkeypatch):
+    _app()
+    dock = _Dock()
+    set_additive(dock, True)
+    dock.cmd.objects.update({"receptor_6171": 0, "receptor_6428": 0, "receptor_6500": 0})
+    set_scene_context(dock, "receptor", selections={"receptor": "receptor_6171 or receptor_6428"})
+    dock.cmd.delete("receptor_6171")
+    get_objects = dock.cmd.get_object_list
+
+    def checked(selection):
+        assert "receptor_6171" not in selection
+        return get_objects(selection)
+
+    monkeypatch.setattr(dock.cmd, "get_object_list", checked)
+    set_scene_context(dock, "receptor", selections={"receptor": "receptor_6500"})
+    assert dock.scene_context.selections["receptor"] == "receptor_6428 or receptor_6500"
+
+
 def test_a_replacing_scene_clears_everything():
     dock = _Dock()
     dock.cmd.objects.update({"a": 1})

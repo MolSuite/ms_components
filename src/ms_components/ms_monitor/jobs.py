@@ -5,7 +5,7 @@ apart) and the time left at the speed of the last minutes. Active jobs come firs
 """
 from __future__ import annotations
 
-from dataclasses import replace
+from copy import copy
 
 from PySide6.QtCore import QEasingCurve, Property, QPropertyAnimation, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPalette, QPen
@@ -57,6 +57,8 @@ def badge_of(job) -> tuple[str, str]:
         return "CANCELING", P["warn"]
     if job.nothing_to_do:  # not a success with no work: there was nothing to run
         return "NOTHING TO DO", P["text_muted"]
+    if job.queued:
+        return "QUEUED", status_color("waiting")
     return job.status.replace("_", " ").upper(), status_color(job.status)
 
 
@@ -129,9 +131,36 @@ _ROLE, _COLOR = Qt.UserRole, Qt.UserRole + 1
 JOB_HUES = ("cyan", "blue", "magenta", "orange", "yellow", "green")  # a job's own color, in the order first seen
 
 
+_ROW = 58  # a row's height when its counts fit beside the bar
+
+
+def _fonts(option) -> tuple[QFont, QFont, QFont]:
+    font, small = QFont(option.font), QFont(option.font)
+    small.setPixelSize(11)
+    tiny = QFont(small)
+    tiny.setPixelSize(10)
+    tiny.setWeight(QFont.DemiBold)
+    return font, small, tiny
+
+
+def _counts_below(job: JobMonitorState, option, width: float) -> float:
+    """The height the counts take on lines of their own under the bar (0: they fit beside it).
+    A long note (`waits for` every job it waits for) wraps there instead of being cut."""
+    _font, small, tiny = _fonts(option)
+    chip = QFontMetricsF(tiny).horizontalAdvance(job.executor) + 22 if job.executor else 0
+    beside = width - 25 - chip - 10 - 60  # what is left of line 2, keeping a bar of 60 px
+    said, fm = counts_label(job), QFontMetricsF(small)
+    if fm.horizontalAdvance(said) <= beside:
+        return 0.0
+    return fm.boundingRect(QRectF(0, 0, max(1.0, width - 25), 1e4), Qt.TextWordWrap, said).height()
+
+
 class _JobRow(QStyledItemDelegate):
     def sizeHint(self, option, index) -> QSize:
-        return QSize(200, 58)
+        job, view = index.data(_ROLE), self.parent()
+        width = view.viewport().width() if isinstance(view, QAbstractItemView) else 200
+        below = _counts_below(job, option, width - 1) if job is not None else 0.0
+        return QSize(200, _ROW + (int(below) + 4 if below else 0))
 
     def paint(self, p: QPainter, option, index) -> None:
         job: JobMonitorState = index.data(_ROLE)
@@ -158,11 +187,9 @@ class _JobRow(QStyledItemDelegate):
         p.drawRoundedRect(QRectF(r.left() + 4, r.top() + 7, 3, r.height() - 14), 1.5, 1.5)
         x, right, top = r.left() + 15, r.right() - 9, r.top() + 7
         muted, text = pal.color(QPalette.ColorRole.PlaceholderText), pal.color(QPalette.ColorRole.Text)
-        font, small = QFont(option.font), QFont(option.font)
-        small.setPixelSize(11)
-        tiny = QFont(small)
-        tiny.setPixelSize(10)
-        tiny.setWeight(QFont.DemiBold)
+        font, small, tiny = _fonts(option)
+        below = _counts_below(job, option, r.width())
+        left = x
 
         # the status, an uppercase badge on the right
         p.setFont(tiny)
@@ -207,9 +234,13 @@ class _JobRow(QStyledItemDelegate):
             x += cw + 10
         p.setFont(small)
         said = counts_label(job)
-        sw = p.fontMetrics().horizontalAdvance(said)
         p.setPen(muted)
-        p.drawText(QRectF(right - sw, line, sw, 17), Qt.AlignRight | Qt.AlignVCenter, said)
+        if below:  # its own lines under the bar, which then takes the whole width
+            p.drawText(QRectF(left, line + 21, right - left, below), Qt.AlignLeft | Qt.TextWordWrap, said)
+            sw = -12.0
+        else:
+            sw = p.fontMetrics().horizontalAdvance(said)
+            p.drawText(QRectF(right - sw, line, sw, 17), Qt.AlignRight | Qt.AlignVCenter, said)
         bar = QRectF(x, line + 6.5, max(0.0, right - sw - 12 - x), 4)
         p.setPen(Qt.NoPen)
         p.setBrush(pal.color(QPalette.ColorRole.Mid))
@@ -218,7 +249,7 @@ class _JobRow(QStyledItemDelegate):
         if total and bar.width() > 0:
             done = bar.width() * min(1.0, job.chunks_done / total)
             gone = bar.width() * min(1.0, job.chunks_failed / total)
-            p.setBrush(QColor(P["ok"]) if job.status.startswith("completed") else accent if job.status == "running" else muted)
+            p.setBrush(QColor(P["ok"]))  # done is green everywhere: the status is the badge's
             p.drawRoundedRect(QRectF(bar.left(), bar.top(), done, bar.height()), 2, 2)
             p.setBrush(QColor(P["error"]))
             p.drawRect(QRectF(bar.left() + done, bar.top(), gone, bar.height()))
@@ -231,8 +262,10 @@ def _with_what_they_wait_for(jobs: list[JobMonitorState]) -> list[JobMonitorStat
     said = []
     for job in jobs:
         names = [going[key] for key in job.after if key in going and key != job.job_id]
-        waits = job.status == "waiting" and names and not job.note
-        said.append(replace(job, note="waits for " + ", ".join(dict.fromkeys(names))) if waits else job)
+        if job.status == "waiting" and names and not job.note:
+            job = copy(job)  # Keep the chunk groups already prepared by the poller.
+            job.note = "waits for " + ", ".join(dict.fromkeys(names))
+        said.append(job)
     return said
 
 
@@ -250,6 +283,7 @@ class JobList(QListWidget):
         self.setStyleSheet("QListWidget { background: transparent; }")
         self.setMouseTracking(True)
         self.setSpacing(0)
+        self.setResizeMode(QListWidget.Adjust)  # a row's height follows the width its note wraps in
         self._search, self._status, self._executors = "", "all", None
         self._hues: dict[str, int] = {}
         self.currentItemChanged.connect(lambda item, _: self.job_selected.emit(None if item is None else item.data(_ROLE).job_id))
@@ -267,6 +301,9 @@ class JobList(QListWidget):
         for at, job in enumerate(jobs):
             self.item(at).setData(_ROLE, job)
             self.item(at).setData(_COLOR, self.color_of(job.job_id))
+            # The row paints both elided: the full name and note are readable on hover.
+            self.item(at).setToolTip(f"{job.label}\n{counts_label(job)}")
+        self.scheduleDelayedItemsLayout()  # a note that came or went changes a row's height
         self._apply_filters()
         if chosen and self.selected_job_id() != chosen:
             self.select_job(chosen)
