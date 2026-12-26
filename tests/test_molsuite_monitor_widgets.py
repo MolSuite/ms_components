@@ -110,7 +110,7 @@ def test_chunk_grid_waits_for_a_consistent_total_and_rebuilds_on_a_total_change(
         assert detail._grid_meta.text() == message
     detail._show_grid(_job(chunks_total=4, chunk_states=b"\x02\x01"))
     assert detail._grid.groups.counts[-1] == (1, 0, 0, 0, 0)
-    assert detail._grid_legend.toolTip() == "1 done · 0 writing · 1 assigned · 2 pending · 0 failed"
+    assert tuple(map(sum, zip(*detail._grid.groups.counts))) == (2, 1, 1, 0, 0)
 
     job = _job(chunks_total=36_160, chunk_states=b"\x02\x01")
 
@@ -177,6 +177,29 @@ def test_chunk_detail_follows_running_work_and_keeps_manual_selection_and_scroll
 
     detail.set_job(_job(job_id="small", chunks_total=6, chunk_states=bytes(6)))
     assert grid.selected is None and not detail._chunk_detail.isVisibleTo(detail)
+
+
+def test_the_strip_takes_the_height_the_groups_do_not_need():
+    app = QApplication.instance() or QApplication([])
+    detail = JobDetail()
+    detail.show()
+
+    def blank(width, height, total):
+        """The height under the last cell of the groups."""
+        detail.resize(width, height)
+        detail.set_job(_job(chunks_total=total, chunk_states=b"\x02\x01"))
+        for _ in range(3):
+            app.processEvents()
+        return detail._grid.height() - detail._grid._geometry[-1][0].bottom()
+
+    assert blank(1000, 680, 14_344) == 0
+    wide = blank(1700, 1000, 14_344), detail._chunk_scroll.height()
+    assert wide[0] == 0 and wide[1] > 2 * detail._grid.height()
+    assert blank(1000, 680, 14_344) == 0  # narrower again: more rows, and the room for them
+    assert detail._grid._geometry[0][0].width() == 36
+    blank(1000, 680, 800)  # one cell per chunk, no strip: the grid has the whole panel
+    assert not detail._chunk_detail.isVisibleTo(detail) and detail._grid.height() > 400
+    detail.close()
 
 
 def test_chunk_detail_shows_whole_group_when_it_fits():
@@ -308,7 +331,7 @@ def test_the_detail_shows_the_numbers_the_tasks_and_the_failures_grouped():
     assert detail._left.value.text() == "10s"
     assert detail._progress.value.text() == "2 / 8" and detail._pct.text() == "38%" and detail._legend[0][0].text() == "1"
     assert detail._bar.parts == (2, 0, 4, 1, 1) and (detail._speed.value.text(), detail._speed.unit.text()) == ("30.0", "chunks/min")
-    assert detail._grid.isVisibleTo(detail) and detail._grid_legend.toolTip() == "2 done · 0 writing · 4 assigned · 1 pending · 1 failed"
+    assert detail._grid.isVisibleTo(detail) and tuple(map(sum, zip(*detail._grid.groups.counts))) == (1, 4, 2, 1, 0)
     assert detail._tabs.tabText(detail._tabs.indexOf(detail._running)) == "Tasks  5"
     # what a chunk takes over the tasks that ended, times the chunks a task carries, says which is slow
     assert "1 slow" in detail._tab_meta.text() and "12 chunks" in detail._tab_meta.text() and "10.0s" in detail._tab_meta.text()
@@ -717,7 +740,7 @@ def test_cards_and_grid_count_from_the_same_chunk_bytes():
     detail = JobDetail()
     detail.set_job(job)
     assert detail._bar.parts == (3, 1, 1, 1, 4) and sum(detail._bar.parts) == 10
-    assert detail._grid_legend.toolTip() == "3 done · 1 writing · 1 assigned · 4 pending · 1 failed"
+    assert tuple(map(sum, zip(*detail._grid.groups.counts))) == (4, 1, 3, 1, 1)
     assert (detail._legend[4][0].text(), detail._legend[0][0].text()) == ("1", "4")
 
 
