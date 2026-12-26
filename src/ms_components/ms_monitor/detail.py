@@ -36,13 +36,14 @@ from ms_components.ms_monitor.models import ChunkGroups, FailureState, JobMonito
 from ms_components.ms_monitor.palette import P
 from ms_components.theme import font
 
+QWIDGETSIZE_MAX = (1 << 24) - 1  # Qt's "no maximum", which PySide6 does not export
 SLOW = 2.5  # a task that has run this many times what its chunks take on average reads as slow
 
 # ms_flow's chunk byte: 0 pending, 1 assigned (in a task), 2 done, 3 failed, 4 computed (its result on
 # the way to the app, which writes it; done once delivered: shown as "writing", "computed" reads as done). "assigned", not "running": what runs is
 # a task (`tasks_running`, "executing"), and one carries several chunks.
 _STATES = ("pending", "assigned", "done", "failed", "writing")
-_LEGEND = (2, 4, 1, 0, 3)
+_LEGEND = (2, 4, 1, 0, 3)  # a cell's tooltip
 _TABLE = (2, 4, 1, 0)  # the progress card's counts, in the bar's order
 _CHUNK_COUNTS = tuple(tuple(int(at == state) for at in range(5)) for state in range(5))
 
@@ -141,7 +142,13 @@ class ChunkGrid(QWidget):
             return
         n = len(self.groups.counts)
         if self._cell_size is None:
-            size, gap, self._columns = layout_cells(n, self.width(), self.height(), 36 if self.groups.per_cell > 1 else 22)
+            grouped = self.groups.per_cell > 1
+            size, gap, self._columns = layout_cells(n, self.width(), self.height(), 36 if grouped else 22)
+            # Groups have the strip of the selected one under them: no taller than their cells at
+            # full size, and the strip gets the rest.
+            columns = max(1, (self.width() + 4) // 40)
+            self.setMaximumHeight(max(self.minimumHeight(), (n + columns - 1) // columns * 40 - 4) if grouped
+                                  else QWIDGETSIZE_MAX)
         else:
             size, gap = self._cell_size, 2
             self._columns = max(1, (self.width() + gap) // (size + gap))
@@ -619,14 +626,6 @@ class JobDetail(QWidget):
         detail_box.addWidget(self._chunk_scroll, 1)
         grid_box.addWidget(self._chunk_detail, 1)
 
-        self._grid_legend = _muted()
-        self._grid_legend.setTextFormat(Qt.RichText)
-        self._grid_legend.setAlignment(Qt.AlignRight | Qt.AlignBottom)
-        self._grid_legend.setWordWrap(True)
-        self._grid_legend.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self._grid_legend.setFixedHeight(30)
-        grid_box.addWidget(self._grid_legend)
-
         side = _panel(work)
         side_box = QVBoxLayout(side)
         side_box.setContentsMargins(10, 10, 10, 10)
@@ -854,16 +853,9 @@ class JobDetail(QWidget):
                     note = "Waiting for the chunk total."
             self._grid_meta.setText(meta)
             self._grid_note.setText(note)
-            self._grid_legend.setText("")
-            self._grid_legend.setToolTip("")
             return
         scale = "1 chunk" if groups.per_cell == 1 else f"up to {groups.per_cell:,} chunks"
         self._grid_meta.setText(f"{plural(groups.total, 'chunk')} · 1 cell = {scale}")
-        totals = tuple(map(sum, zip(*groups.counts)))
-        colors = _colors()
-        labels = {at: f"{totals[at]:,} {_STATES[at]}" for at in _LEGEND}
-        self._grid_legend.setText(" &nbsp; ".join(f"<nobr>{_swatch(colors[at], labels[at])}</nobr>" for at in _LEGEND))
-        self._grid_legend.setToolTip(" · ".join(labels.values()))
 
     def _select_chunk_group(self, at: int) -> None:
         if at == self._grid.selected:
